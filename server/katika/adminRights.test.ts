@@ -19,7 +19,14 @@ const allowed = (access: KatikaAccess, method: string, p: string) => isAllowed(a
 
 describe('Droits des administrateurs de katika', () => {
   it('chaque route /api/katika du serveur est classée', () => {
-    const source = fs.readFileSync(path.join(process.cwd(), 'server.ts'), 'utf8');
+    const routesDir = path.join(process.cwd(), 'server', 'routes');
+    const files = [
+      path.join(process.cwd(), 'server.ts'),
+      ...(fs.existsSync(routesDir)
+        ? fs.readdirSync(routesDir).filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts')).map((f) => path.join(routesDir, f))
+        : []),
+    ];
+    const source = files.map((f) => fs.readFileSync(f, 'utf8')).join('\n');
     const routes = [...source.matchAll(/app\.(get|post|put|patch|delete)\('\/api\/katika(\/[^']*)'/g)];
     assert.ok(routes.length > 40);
     const unclassified = routes

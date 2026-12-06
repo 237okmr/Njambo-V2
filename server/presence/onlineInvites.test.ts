@@ -113,6 +113,7 @@ beforeEach(() => {
 afterEach(() => {
   manager.setCashTableRuntimeForTest(null);
   RoomManager.setPresenceSettingsRuntimeForTest(null);
+  RoomManager.setSocialRelationsRuntimeForTest(null);
 });
 
 async function invite(from: ReturnType<typeof connect>, target: string, roomCode: string) {
@@ -255,6 +256,28 @@ describe('invitations directes', () => {
     manager.handleRespondDirectInvite(ben.client, { type: 'RESPOND_DIRECT_INVITE', playerId: 'ben', inviteId: id, agree: true });
     assert.equal(ben.last('ERROR')?.errorCode, 'INVITE_EXPIRED');
     assert.equal(ben.client.roomCode, null);
+  });
+
+  it('refuse une invitation si l’expéditeur ou le destinataire a bloqué l’autre (BLOCKED)', async () => {
+    manager.rooms.set('T1', room({ id: 'T1' }));
+    const host = connect('host', 'T1');
+    const ben = connect('ben');
+    const blockedByTarget = new Map<string, Set<string>>([['ben', new Set(['host'])]]);
+    RoomManager.setSocialRelationsRuntimeForTest({
+      loadConfirmedFriends: async () => new Set(),
+      loadBlockedIds: async (uid) => blockedByTarget.get(uid) ?? new Set(),
+    });
+    await invite(host, 'ben', 'T1');
+    assert.equal(host.last('ERROR')?.errorCode, 'BLOCKED');
+    assert.equal(ben.last('DIRECT_INVITE_RECEIVED'), undefined);
+
+    RoomManager.setSocialRelationsRuntimeForTest({
+      loadConfirmedFriends: async () => new Set(),
+      loadBlockedIds: async (uid) => (uid === 'host' ? new Set(['ben']) : new Set()),
+    });
+    await invite(host, 'ben', 'T1');
+    assert.equal(host.last('ERROR')?.errorCode, 'BLOCKED');
+    assert.equal(manager.pendingInvitations.size, 0);
   });
 });
 

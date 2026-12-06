@@ -28,6 +28,8 @@ const EXCLUDED_FILES = [
   'server/aiAdminChat.ts',
   'server/engine/engineParams.ts',
   'server/katika/',
+  'server/routes/katikaAdminRoutes.ts',
+  'server/routes/katikaCashRoutes.ts',
   'server/cash/cashConfigRules.ts',
   'server/cash/cashConfigStore.ts',
   'server/cash/cashSecrets.ts',
@@ -50,6 +52,7 @@ const KATIKA_WARNING = 'Avertissement lu dans Katika seulement.';
 const CONNECTION_CHECK = 'Essai de connexion du prestataire, lu dans Katika seulement.';
 const UNUSED = 'Fonction sans appelant, jamais affichée.';
 const ADMIN_NOTE = 'Note de suivi d’un paiement, lue dans Katika seulement.';
+const PUSH_TEST = 'Bouton « Tester les notifications » demandé explicitement par le joueur.';
 const CAMPAY_CLIENT = 'server/cash/campayClient.ts';
 const WITHDRAWAL_RULES = 'server/cash/withdrawalRules.ts';
 const WITHDRAWALS = 'server/cash/withdrawals.ts';
@@ -80,6 +83,9 @@ const ALLOWED: { file: string; text: string; why: string }[] = [
   { file: WITHDRAWAL_RULES, text: 'Montant différent chez Campay', why: ADMIN_NOTE },
   { file: WITHDRAWALS, text: 'Aucune réponse de Campay', why: ADMIN_NOTE },
   { file: WITHDRAWALS, text: 'Référence Campay illisible', why: ADMIN_NOTE },
+  { file: 'server/routes/pushRoutes.ts', text: 'userId et endpoint requis pour le test', why: PUSH_TEST },
+  { file: 'server/routes/pushRoutes.ts', text: 'Patientez quelques secondes avant un nouveau test.', why: PUSH_TEST },
+  { file: 'server/routes/pushRoutes.ts', text: '🃏 Njambo Kora — test réussi', why: PUSH_TEST },
 ];
 
 const SKIPPED_ATTRIBUTES = new Set(['className', 'id', 'key', 'style', 'href', 'src', 'type', 'data-testid']);

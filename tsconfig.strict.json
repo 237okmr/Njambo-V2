@@ -1,0 +1,23 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "strict": true
+  },
+  "include": [
+    "server/cash/**/*.ts",
+    "server/katika/**/*.ts",
+    "server/presence/**/*.ts",
+    "server/diagnostics/**/*.ts",
+    "server/linkPreview/**/*.ts",
+    "server/auth/**/*.ts",
+    "server/ranks/**/*.ts"
+  ],
+  "exclude": [
+    "dist",
+    "node_modules",
+    "server/cash/cashInvitePreview.test.ts",
+    "server/presence/appointments.test.ts",
+    "server/presence/onlineInvites.test.ts",
+    "server/presence/searchCalls.test.ts"
+  ]
+}

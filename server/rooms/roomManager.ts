@@ -4,14 +4,33 @@ import { ClientMessage, ServerMessage } from '../types';
 import { ActiveRoomState, ServerGameEngine, maskOpponentCards, selectBotToReplace, syncRoomPlayersWithGameState, PlayerAlert } from '../engine/serverGameEngine';
 import { getEngineConfig, updateEngineConfig as applyEngineConfigUpdate, KatikaEngineConfig, DEFAULT_ENGINE_CONFIG } from '../engine/engineConfig';
 import { PARAM_BY_KEY, clampParamValue } from '../engine/engineParams';
-import { pushService, buildGameUrl, buildCashGameUrl } from '../pushService';
-import { DEFAULT_PRESENCE_SETTINGS, PresenceSettings, buildOnlinePlayers, checkInviteQuota, isGoogleUserId, mayReceiveInvite, normalizePresenceSettings } from '../presence/onlinePlayersRules';
+import { pushService, buildGameUrl } from '../pushService';
+import { DEFAULT_PRESENCE_SETTINGS, PresenceSettings, buildOnlinePlayers, isGoogleUserId, normalizePresenceSettings } from '../presence/onlinePlayersRules';
 import { PresenceSettingsRuntime, firestorePresenceSettings } from '../presence/presenceSettingsStore';
-import { Appointment, AppointmentView, applyAnswer, buildAppointmentViews, describeDelay, dueReminders, isAppointmentOver, normalizeAnswer, refusalMessage, validateNewAppointment } from '../presence/appointmentsRules';
+import { Appointment } from '../presence/appointmentsRules';
 import { AppointmentsRuntime, firestoreAppointments } from '../presence/appointmentsStore';
-import { SearchCall, SearchCallView, addPartant, buildCallViews, checkSearchCooldown, isCallLive, normalizeSearchMode, selectRecipients } from '../presence/searchCallsRules';
+import { SearchCall, isCallLive } from '../presence/searchCallsRules';
+import type { SocialContext } from '../presence/socialContext';
+import {
+  buildSearchViewFor as buildSearchViewForImpl,
+  sendSearchCallsTo as sendSearchCallsToImpl,
+  handleStartSearch as handleStartSearchImpl,
+  handleStopSearch as handleStopSearchImpl,
+  handleReplySearch as handleReplySearchImpl,
+} from '../presence/searchCallsHandlers';
+import {
+  sendAppointmentsTo as sendAppointmentsToImpl,
+  handleCreateAppointment as handleCreateAppointmentImpl,
+  handleRespondAppointment as handleRespondAppointmentImpl,
+  handleCancelAppointment as handleCancelAppointmentImpl,
+  runAppointmentTick as runAppointmentTickImpl,
+} from '../presence/appointmentsHandlers';
+import {
+  handleSendDirectInvite as handleSendDirectInviteImpl,
+  handleRespondDirectInvite as handleRespondDirectInviteImpl,
+} from '../presence/directInvitesHandlers';
 import { APP_VERSION } from '../../src/version';
-import { verifyFirebaseIdToken } from '../firebaseAdmin';
+import { verifyFirebaseIdToken, getFirebaseAdminAppDb } from '../firebaseAdmin';
 import { randomBytes } from 'crypto';
 import { FreeOpenTable, OpenTableRoomView, buildCashOpenLevels, buildFreeOpenTables } from './openTablesRules';
 import { CashLedgerError } from '../cash/cashTypes';
@@ -34,9 +53,7 @@ import { saveKoraMoment } from './koraMomentStore';
 import { recordMultiplayerPartie } from './gameRecordStore';
 import { recordPresenceSeen } from './presenceDaily';
 import { shouldBotAcceptBetIncrease, BOT_BET_INCREASE_AGREE_EMOTES, BOT_BET_INCREASE_DECLINE_EMOTES } from '../../src/utils/ai';
-import { collection, query, where, getDocs, doc, getDoc } from 'firebase/firestore';
 import { recordServerReads } from '../katika/readBudget';
-import { db } from '../../src/lib/firebase';
 import { scheduleRoomSnapshot, deleteRoomSnapshot, saveRoomSnapshotNow, flushAllPendingSnapshots, loadRoomsAtBoot, hashReconnectToken } from './roomSnapshotStore';
 import { recordReconnection, recordIdentitySubstitution, recordRejectedInvalidIdentifier, recordSeatReleased, recordRoomRestored, recordRelayTriggered, recordAuthTimeout, recordAuthTokenInvalid } from './connectionMetrics';
 
@@ -59,6 +76,35 @@ const SERVER_EPOCH = Date.now();
 
 ServerGameEngine.setRoomGetter((roomId) => RoomManager.getRoom(roomId));
 
+export interface SocialRelationsRuntime {
+  loadConfirmedFriends: (uid: string) => Promise<Set<string>>;
+  loadBlockedIds: (uid: string) => Promise<Set<string>>;
+}
+
+const firestoreSocialRelations: SocialRelationsRuntime = {
+  async loadConfirmedFriends(uid) {
+    const snapshot = await getFirebaseAdminAppDb()
+      .collection('users')
+      .doc(uid)
+      .collection('friends')
+      .where('status', '==', 'ACCEPTED')
+      .get();
+    recordServerReads(snapshot.size);
+    const ids = new Set<string>();
+    snapshot.forEach((docSnap) => {
+      const data = docSnap.data();
+      const fId = data?.friendUid || docSnap.id;
+      if (fId) ids.add(fId);
+    });
+    return ids;
+  },
+  async loadBlockedIds(uid) {
+    const snap = await getFirebaseAdminAppDb().collection('blocked_players').doc(uid).get();
+    recordServerReads(1);
+    return new Set<string>(snap.exists ? ((snap.data()?.blockedUserIds as string[]) || []) : []);
+  },
+};
+
 export class RoomManager {
   private static rooms = new Map<string, MultiplayerRoom>();
   private static roomStates = new Map<string, ActiveRoomState>();
@@ -72,6 +118,8 @@ export class RoomManager {
   private static presenceSettingsCache = new Map<string, PresenceSettings>(); // playerId -> réglages de visibilité (lus une fois)
   private static presenceSettingsLoading = new Map<string, Promise<PresenceSettings | undefined>>();
   private static blockedIdsCache = new Map<string, { ids: Set<string>; fetchedAt: number }>(); // playerId -> joueurs qu'il a bloqués
+  private static socialRelationsRuntime: SocialRelationsRuntime = firestoreSocialRelations;
+  private static socialRelationsEnabled = false;
   private static openTableRefs = new Map<string, { uid: string; roomId: string; expiresAt: number }>(); // référence opaque -> table d'ami
   private static cashViewAccessCache = new Map<string, { allowed: boolean; fetchedAt: number }>(); // playerId -> droit de voir les niveaux Cash
   private static presenceSettingsRuntime: PresenceSettingsRuntime = firestorePresenceSettings;
@@ -5971,27 +6019,31 @@ export class RoomManager {
    * Amis confirmés d'un joueur (status === 'ACCEPTED'), relus dans Firestore au plus une fois par friendListCacheSeconds.
    * Lecture impossible : on garde la dernière liste connue, sinon une liste vide (personne n'est alors ami).
    */
+  public static enableSocialRelationsStore(): void {
+    this.socialRelationsEnabled = true;
+  }
+
+  public static setSocialRelationsRuntimeForTest(runtime: SocialRelationsRuntime | null): void {
+    this.socialRelationsRuntime = runtime ?? firestoreSocialRelations;
+    this.confirmedFriendsCache.clear();
+    this.blockedIdsCache.clear();
+  }
+
   private static async getConfirmedFriendIds(uid: string): Promise<Set<string>> {
     const now = Date.now();
     const cacheMs = Number(this.engineConfig.friendListCacheSeconds ?? 60) * 1000;
     const cached = this.confirmedFriendsCache.get(uid);
     if (cached && cacheMs > 0 && now - cached.fetchedAt < cacheMs) return cached.ids;
-    const ids = new Set<string>();
+    if (this.socialRelationsRuntime === firestoreSocialRelations && !this.socialRelationsEnabled) {
+      return cached ? cached.ids : new Set<string>();
+    }
     try {
-      const friendsRef = collection(db, 'users', uid, 'friends');
-      const q = query(friendsRef, where('status', '==', 'ACCEPTED'));
-      const snapshot = await getDocs(q);
-      recordServerReads(snapshot.size);
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        const fId = data?.friendUid || docSnap.id;
-        if (fId) ids.add(fId);
-      });
+      const ids = await this.socialRelationsRuntime.loadConfirmedFriends(uid);
       this.confirmedFriendsCache.set(uid, { ids, fetchedAt: now });
       return ids;
     } catch (err) {
       console.error('[RoomManager] Erreur lors de la récupération des amis confirmés:', err);
-      return cached ? cached.ids : ids;
+      return cached ? cached.ids : new Set<string>();
     }
   }
 
@@ -6064,10 +6116,11 @@ export class RoomManager {
     const cacheMs = Number(this.engineConfig.friendListCacheSeconds ?? 60) * 1000;
     const cached = this.blockedIdsCache.get(uid);
     if (cached && cacheMs > 0 && now - cached.fetchedAt < cacheMs) return cached.ids;
+    if (this.socialRelationsRuntime === firestoreSocialRelations && !this.socialRelationsEnabled) {
+      return cached ? cached.ids : new Set<string>();
+    }
     try {
-      const snap = await getDoc(doc(db, 'blocked_players', uid));
-      recordServerReads(1);
-      const ids = new Set<string>(snap.exists() ? ((snap.data()?.blockedUserIds as string[]) || []) : []);
+      const ids = await this.socialRelationsRuntime.loadBlockedIds(uid);
       this.blockedIdsCache.set(uid, { ids, fetchedAt: now });
       return ids;
     } catch (err) {
@@ -6234,281 +6287,64 @@ export class RoomManager {
     this.sendMessage(client.socket, { type: 'PRESENCE_SETTINGS', presenceSettings: next, timestamp: Date.now() });
   }
 
+  private static getSocialContext(): SocialContext {
+    return {
+      clients: this.clients,
+      rooms: this.rooms,
+      userPresences: this.userPresences,
+      presenceSettingsCache: this.presenceSettingsCache,
+      cashSearchAccessCache: this.cashSearchAccessCache,
+      searchCalls: this.searchCalls,
+      lastSearchNotifiedAt: this.lastSearchNotifiedAt,
+      appointments: this.appointments,
+      pendingInvitations: this.pendingInvitations,
+      lastDirectInviteTimestamps: this.lastDirectInviteTimestamps,
+      directInviteSendLog: this.directInviteSendLog,
+      getEngineConfig: () => this.engineConfig,
+      getAppointmentsLoaded: () => this.appointmentsLoaded,
+      setAppointmentsLoaded: (loaded) => {
+        this.appointmentsLoaded = loaded;
+      },
+      getAppointmentsLoading: () => this.appointmentsLoading,
+      setAppointmentsLoading: (loading) => {
+        this.appointmentsLoading = loading;
+      },
+      getAppointmentsRuntime: () => this.appointmentsRuntime,
+      sendMessage: (socket, message) => this.sendMessage(socket, message),
+      isVerifiedGooglePlayer: (client) => this.isVerifiedGooglePlayer(client),
+      getActivePlayerSanction: (playerId) => this.getActivePlayerSanction(playerId),
+      getConfirmedFriendIds: (uid) => this.getConfirmedFriendIds(uid),
+      getBlockedIds: (uid) => this.getBlockedIds(uid),
+      loadPresenceSettings: (uid) => this.loadPresenceSettings(uid),
+      mayViewCashLevels: (uid) => this.mayViewCashLevels(uid),
+      getCashRuntime: () => this.getCashRuntime(),
+      handleJoinRoom: (client, msg) => this.handleJoinRoom(client, msg),
+    };
+  }
+
   // ── « Je cherche une partie » ─────────────────────────────────────────────────────────────────────────────────
 
-  /** Droit de lancer un appel Cash ou d'y répondre : accès Kora Cash ouvert, 18 ans confirmés, ni pause ni exclusion. */
-  private static async mayUseCashSearch(uid: string): Promise<boolean> {
-    const now = Date.now();
-    const cacheMs = Number(this.engineConfig.openTablesAccessCacheSeconds ?? 60) * 1000;
-    const cached = this.cashSearchAccessCache.get(uid);
-    if (cached && now - cached.fetchedAt < cacheMs) return cached.allowed;
-    let allowed = false;
-    try {
-      allowed = (await this.mayViewCashLevels(uid)) && (await this.getCashRuntime().hasConsent(uid));
-    } catch (err) {
-      console.warn('[RoomManager] Droit d\'appel Kora Cash impossible à lire:', err instanceof Error ? err.message : String(err));
-    }
-    this.cashSearchAccessCache.set(uid, { allowed, fetchedAt: now });
-    return allowed;
-  }
-
-  /** Joueur connecté et pas en pleine partie : il peut encore être rejoint. */
-  private static isSearchCallerAvailable(uid: string): boolean {
-    const other = this.clients.get(uid);
-    if (!other || other.socket.readyState !== WebSocket.OPEN) return false;
-    const presence = this.userPresences.get(uid);
-    if (presence?.status === 'IN_GAME') return false;
-    const room = other.roomCode ? this.rooms.get(other.roomCode) : undefined;
-    return !(room && room.status === 'PLAYING');
-  }
-
-  /** Table gratuite en attente où l'appelant est assis, avec une place libre. Sinon null. */
-  private static findJoinableCallerRoom(uid: string): MultiplayerRoom | null {
-    const other = this.clients.get(uid);
-    const room = other?.roomCode ? this.rooms.get(other.roomCode) : undefined;
-    if (!room || room.cash || room.status !== 'LOBBY') return null;
-    if (!(room.players || []).some((p) => p.id === uid)) return null;
-    return (room.players || []).length < room.maxPlayers ? room : null;
-  }
-
   /** Appels visibles par ce joueur, et son propre appel. Rien n'est lu dans Firestore hors listes déjà mises en cache. */
-  private static async buildSearchViewFor(uid: string): Promise<{ views: SearchCallView[]; mine: ServerMessage['mySearch'] }> {
-    const now = Date.now();
-    const live = [...this.searchCalls.values()].filter((c) => isCallLive(c, now));
-    const mineCall = this.searchCalls.get(uid);
-    const mine = mineCall && isCallLive(mineCall, now) ? { mode: mineCall.mode, expiresAt: mineCall.expiresAt, partants: mineCall.partants } : null;
-    const others = live.filter((c) => c.userId !== uid);
-    if (others.length === 0) return { views: [], mine };
-
-    const [friendIds, settings, myBlocked] = await Promise.all([
-      this.getConfirmedFriendIds(uid),
-      this.loadPresenceSettings(uid),
-      this.getBlockedIds(uid),
-    ]);
-    const blockedByCaller = new Set<string>();
-    await Promise.all(
-      others.map(async (c) => {
-        if (myBlocked.has(c.userId) || (await this.getBlockedIds(c.userId)).has(uid)) blockedByCaller.add(c.userId);
-      })
-    );
-    const cashOk = others.some((c) => c.mode === 'CASH') ? await this.mayUseCashSearch(uid) : false;
-    const views = buildCallViews({
-      viewerId: uid,
-      calls: others,
-      nowMs: now,
-      friendIds,
-      canSeeMode: (mode) => (mode === 'CASH' ? cashOk : true),
-      isBlocked: (id) => blockedByCaller.has(id),
-      isCallerAvailable: (id) => this.isSearchCallerAvailable(id),
-      canJoinCaller: (id) => this.findJoinableCallerRoom(id) !== null && !blockedByCaller.has(id),
-      strangerAllowed: settings?.searchAlerts === true,
-      limit: Number(this.engineConfig.onlinePlayersListMax ?? 50),
-    });
-    return { views, mine };
+  private static buildSearchViewFor(uid: string): ReturnType<typeof buildSearchViewForImpl> {
+    return buildSearchViewForImpl(this.getSocialContext(), uid);
   }
 
   /** Envoie à ce joueur (s'il est connecté) les appels qu'il voit. */
-  private static async sendSearchCallsTo(uid: string): Promise<void> {
-    const target = this.clients.get(uid);
-    if (!target || target.socket.readyState !== WebSocket.OPEN || !this.isVerifiedGooglePlayer(target)) return;
-    try {
-      const { views, mine } = await this.buildSearchViewFor(uid);
-      this.sendMessage(target.socket, { type: 'SEARCH_CALLS_UPDATE', searchCalls: views, mySearch: mine, timestamp: Date.now() });
-    } catch (err) {
-      console.warn('[RoomManager] Liste des appels impossible à produire:', err instanceof Error ? err.message : String(err));
-    }
+  private static sendSearchCallsTo(uid: string): Promise<void> {
+    return sendSearchCallsToImpl(this.getSocialContext(), uid);
   }
 
-  public static async handleStartSearch(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const refuse = (error: string, errorCode: 'AUTH_REQUIRED' | 'RATE_LIMITED' | 'GENERIC' = 'GENERIC') =>
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode, error });
-    if (msg.isGuest || !this.isVerifiedGooglePlayer(client)) return refuse('Connecte-toi avec Google pour dire que tu cherches une partie.', 'AUTH_REQUIRED');
-    const uid = client.playerId;
-    const mode = normalizeSearchMode(msg.searchMode);
-    if (!mode) return refuse('Ton appel n\'a pas pu être lancé. Réessaie.');
-
-    const sanction = this.getActivePlayerSanction(uid);
-    if (sanction && (sanction.status === 'BANNED' || sanction.sanctionType === 'TEMP_BAN' || sanction.sanctionType === 'PERM_BAN')) {
-      return refuse('Tu ne peux pas lancer d\'appel pour le moment.');
-    }
-    if (this.engineConfig.isMaintenanceMode) return refuse('Le jeu est en maintenance. Réessaie plus tard.');
-    if (!this.isSearchCallerAvailable(uid)) return refuse('Tu ne peux pas lancer d\'appel en pleine partie.');
-    if (mode === 'CASH') {
-      const access = await this.getCashRuntime().getAccess().catch(() => ({ open: false }));
-      if (!access.open || !(await this.mayUseCashSearch(uid))) return refuse('Kora Cash n\'est pas accessible pour toi pour le moment.');
-    }
-
-    const now = Date.now();
-    const existing = this.searchCalls.get(uid);
-    if (existing && isCallLive(existing, now)) {
-      void this.sendSearchCallsTo(uid);
-      return;
-    }
-    const cooldownMs = Number(this.engineConfig.searchCallCooldownSeconds ?? 300) * 1000;
-    const cooldown = checkSearchCooldown(this.lastSearchNotifiedAt.get(uid), now, cooldownMs);
-    if (!cooldown.allowed) {
-      const minutes = Math.max(1, Math.ceil(cooldown.retryAfterMs / 60000));
-      return refuse(`Patiente ${minutes} minute${minutes > 1 ? 's' : ''} avant de relancer un appel.`, 'RATE_LIMITED');
-    }
-
-    const presence = this.userPresences.get(uid);
-    const displayName = (msg.playerName || presence?.displayName || 'Un joueur').toString().replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 40) || 'Un joueur';
-    const avatarId = (msg.avatarSeed || presence?.avatarId || 'default').toString().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60) || 'default';
-    const call: SearchCall = {
-      userId: uid,
-      displayName,
-      avatarId,
-      mode,
-      startedAt: now,
-      expiresAt: now + Number(this.engineConfig.searchCallLifetimeSeconds ?? 1200) * 1000,
-      partants: [],
-    };
-    this.searchCalls.set(uid, call);
-    this.lastSearchNotifiedAt.set(uid, now);
-
-    await this.notifySearchRecipients(call);
-    void this.sendSearchCallsTo(uid);
+  public static handleStartSearch(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleStartSearchImpl(this.getSocialContext(), client, msg);
   }
 
-  /** Joueurs Google connus de la présence, avec leur statut et leurs réglages d'alertes déjà en mémoire (rien n'est lu dans Firestore). */
-  private static presenceCandidates(now: number): Array<{ userId: string; status: 'AVAILABLE' | 'IN_SOLO' | 'IN_LOBBY' | 'IN_GAME'; online: boolean; searchAlerts?: boolean; hidden?: boolean }> {
-    const freshMs = Number(this.engineConfig.friendPresenceFreshSeconds ?? 25) * 1000;
-    return [...this.userPresences.values()]
-      .filter((p) => isGoogleUserId(p.userId))
-      .map((p) => {
-        const open = this.clients.get(p.userId);
-        const socketOpen = !!open && open.socket.readyState === WebSocket.OPEN;
-        const room = p.currentRoomCode ? this.rooms.get(p.currentRoomCode) : undefined;
-        const status: 'AVAILABLE' | 'IN_SOLO' | 'IN_LOBBY' | 'IN_GAME' =
-          (room && room.status === 'PLAYING') || p.status === 'IN_GAME' ? 'IN_GAME' : p.status === 'IN_SOLO' ? 'IN_SOLO' : p.status === 'IN_LOBBY' || room ? 'IN_LOBBY' : 'AVAILABLE';
-        const settings = this.presenceSettingsCache.get(p.userId);
-        return {
-          userId: p.userId,
-          status,
-          online: p.status !== 'OFFLINE' && (socketOpen || now - p.lastSeenAt < freshMs),
-          searchAlerts: settings?.searchAlerts,
-          hidden: settings?.hidden,
-        };
-      });
-  }
-
-  /** Prévient les destinataires de l'appel : liste en direct s'ils sont connectés, notification dans tous les cas. */
-  private static async notifySearchRecipients(call: SearchCall): Promise<void> {
-    const uid = call.userId;
-    const now = Date.now();
-    try {
-      const friendIds = await this.getConfirmedFriendIds(uid);
-      const candidates = this.presenceCandidates(now);
-      const picked = selectRecipients({
-        callerId: uid,
-        friendIds,
-        candidates,
-        offlineFriendIds: friendIds,
-        max: Number(this.engineConfig.searchCallMaxRecipients ?? 20),
-      });
-      const myBlocked = await this.getBlockedIds(uid);
-
-      await Promise.all(
-        picked.map(async ({ userId: rid }) => {
-          try {
-            if (myBlocked.has(rid) || (await this.getBlockedIds(rid)).has(uid)) return;
-            if (call.mode === 'CASH' && !(await this.mayUseCashSearch(rid))) return;
-            void this.sendSearchCallsTo(rid);
-            const body = call.mode === 'CASH' ? 'Kora Cash · argent réel, 18 ans et plus. Ouvre Social pour répondre.' : 'Ouvre Social pour lui répondre.';
-            pushService
-              .sendNotificationToUser(rid, {
-                title: `🃏 ${call.displayName} cherche une partie`,
-                body,
-                icon: '/icon-192.png',
-                badge: '/badge-96.png',
-                tag: `search-${uid}`,
-                data: {
-                  type: 'SEARCH_CALL',
-                  mode: call.mode,
-                  fromUserId: uid,
-                  fromUserName: call.displayName,
-                  expiresAt: call.expiresAt,
-                  url: `/game/?social=calls&mode=${call.mode === 'CASH' ? 'cash' : 'free'}`,
-                },
-              })
-              .catch((err) => console.warn('[RoomManager] Notification d\'appel non envoyée:', err));
-          } catch (err) {
-            console.warn('[RoomManager] Destinataire d\'appel ignoré:', err instanceof Error ? err.message : String(err));
-          }
-        })
-      );
-    } catch (err) {
-      console.error('[RoomManager] Notification des appels impossible:', err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  public static async handleStopSearch(client: ConnectedClient): Promise<void> {
-    if (!this.isVerifiedGooglePlayer(client)) return;
-    this.searchCalls.delete(client.playerId);
-    await this.sendSearchCallsTo(client.playerId);
+  public static handleStopSearch(client: ConnectedClient): Promise<void> {
+    return handleStopSearchImpl(this.getSocialContext(), client);
   }
 
   /** « Partant » : rejoint l'appelant s'il est assis à une table gratuite libre, sinon le prévient. Jamais de table rejointe côté Cash. */
-  public static async handleReplySearch(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const gone = () => this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Cet appel n\'est plus actif.' });
-    if (msg.isGuest || !this.isVerifiedGooglePlayer(client)) {
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'AUTH_REQUIRED', error: 'Connecte-toi avec Google pour répondre.' });
-      return;
-    }
-    const uid = client.playerId;
-    const targetId = typeof msg.targetPlayerId === 'string' ? msg.targetPlayerId : '';
-    const call = this.searchCalls.get(targetId);
-    if (!call || targetId === uid || !isCallLive(call, Date.now())) return gone();
-
-    const { views } = await this.buildSearchViewFor(uid);
-    const view = views.find((v) => v.userId === targetId);
-    if (!view) return gone();
-
-    if (view.canJoin) {
-      const room = this.findJoinableCallerRoom(targetId);
-      if (room) {
-        this.sendMessage(client.socket, { type: 'OPEN_TABLE_TARGET', matchedRoomCode: room.id, timestamp: Date.now() });
-        return;
-      }
-    }
-
-    const presence = this.userPresences.get(uid);
-    const partant = {
-      userId: uid,
-      displayName: (msg.playerName || presence?.displayName || 'Un joueur').toString().replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 40) || 'Un joueur',
-      avatarId: (msg.avatarSeed || presence?.avatarId || 'default').toString().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60) || 'default',
-    };
-    const next = addPartant(call.partants, partant, Number(this.engineConfig.searchCallMaxPartants ?? 10));
-    if (!next) {
-      const already = call.partants.some((p) => p.userId === uid);
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'GENERIC',
-        error: already ? 'Tu as déjà répondu à cet appel.' : 'Cet appel a déjà assez de réponses.',
-      });
-      return;
-    }
-    call.partants = next;
-    this.sendMessage(client.socket, { type: 'NOTIFICATION', notification: `${call.displayName} est prévenu : tu es partant.` });
-    void this.sendSearchCallsTo(targetId);
-    pushService
-      .sendNotificationToUser(targetId, {
-        title: `🃏 ${partant.displayName} est partant !`,
-        body: 'Ouvre Social pour l\'inviter.',
-        icon: '/icon-192.png',
-        badge: '/badge-96.png',
-        tag: `search-reply-${targetId}`,
-        data: {
-          type: 'SEARCH_CALL',
-          mode: call.mode,
-          reply: true,
-          fromUserId: uid,
-          fromUserName: partant.displayName,
-          expiresAt: call.expiresAt,
-          url: `/game/?social=calls&mode=${call.mode === 'CASH' ? 'cash' : 'free'}`,
-        },
-      })
-      .catch((err) => console.warn('[RoomManager] Notification de réponse non envoyée:', err));
+  public static handleReplySearch(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleReplySearchImpl(this.getSocialContext(), client, msg);
   }
 
   // ── Rendez-vous ───────────────────────────────────────────────────────────────────────────────────────────────
@@ -6520,615 +6356,33 @@ export class RoomManager {
     this.appointmentsLoading = null;
   }
 
-  private static appointmentGraceMs(): number {
-    return Number(this.engineConfig.appointmentGraceMinutes ?? 60) * 60_000;
+  private static sendAppointmentsTo(uid: string): Promise<void> {
+    return sendAppointmentsToImpl(this.getSocialContext(), uid);
   }
 
-  /** Relit les rendez-vous à venir une seule fois (première utilisation après un démarrage). Échec : on réessaiera. */
-  private static async ensureAppointmentsLoaded(): Promise<boolean> {
-    if (this.appointmentsLoaded) return true;
-    if (!this.appointmentsLoading) {
-      this.appointmentsLoading = (async () => {
-        try {
-          const list = await this.appointmentsRuntime.loadUpcoming(Date.now() - this.appointmentGraceMs(), 500);
-          for (const a of list) if (!this.appointments.has(a.id)) this.appointments.set(a.id, a);
-          this.appointmentsLoaded = true;
-        } catch (err) {
-          console.warn('[RoomManager] Lecture des rendez-vous impossible:', err instanceof Error ? err.message : String(err));
-        } finally {
-          this.appointmentsLoading = null;
-        }
-      })();
-    }
-    await this.appointmentsLoading;
-    return this.appointmentsLoaded;
+  public static handleCreateAppointment(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleCreateAppointmentImpl(this.getSocialContext(), client, msg);
   }
 
-  /** Rendez-vous visibles par ce joueur. Aucune lecture Firestore hors listes déjà en cache. */
-  private static async buildAppointmentViewsFor(uid: string): Promise<AppointmentView[]> {
-    if (this.appointments.size === 0) return [];
-    const now = Date.now();
-    const [settings, myBlocked] = await Promise.all([this.loadPresenceSettings(uid), this.getBlockedIds(uid)]);
-    const others = [...new Set([...this.appointments.values()].filter((a) => a.organizerId !== uid).map((a) => a.organizerId))];
-    const blockedOrganizers = new Set<string>();
-    await Promise.all(
-      others.map(async (id) => {
-        if (myBlocked.has(id) || (await this.getBlockedIds(id)).has(uid)) blockedOrganizers.add(id);
-      })
-    );
-    const cashOk = [...this.appointments.values()].some((a) => a.mode === 'CASH' && a.organizerId !== uid) ? await this.mayUseCashSearch(uid) : false;
-    return buildAppointmentViews({
-      viewerId: uid,
-      appointments: this.appointments.values(),
-      nowMs: now,
-      graceMs: this.appointmentGraceMs(),
-      strangerAllowed: settings?.searchAlerts === true,
-      canSeeMode: (mode) => (mode === 'CASH' ? cashOk : true),
-      isBlocked: (id) => blockedOrganizers.has(id),
-      limit: Number(this.engineConfig.onlinePlayersListMax ?? 50),
-    });
+  public static handleRespondAppointment(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleRespondAppointmentImpl(this.getSocialContext(), client, msg);
   }
 
-  private static async sendAppointmentsTo(uid: string): Promise<void> {
-    const target = this.clients.get(uid);
-    if (!target || target.socket.readyState !== WebSocket.OPEN || !this.isVerifiedGooglePlayer(target)) return;
-    try {
-      await this.ensureAppointmentsLoaded();
-      const appointments = await this.buildAppointmentViewsFor(uid);
-      this.sendMessage(target.socket, { type: 'APPOINTMENTS_UPDATE', appointments, timestamp: Date.now() });
-    } catch (err) {
-      console.warn('[RoomManager] Liste des rendez-vous impossible à produire:', err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  private static appointmentPush(uid: string, title: string, body: string, a: Appointment, tag: string): void {
-    pushService
-      .sendNotificationToUser(uid, {
-        title,
-        body,
-        icon: '/icon-192.png',
-        badge: '/badge-96.png',
-        tag,
-        data: {
-          type: 'APPOINTMENT',
-          mode: a.mode,
-          appointmentId: a.id,
-          fromUserId: a.organizerId,
-          fromUserName: a.organizerName,
-          expiresAt: a.startsAt,
-          url: `/game/?social=calls&mode=${a.mode === 'CASH' ? 'cash' : 'free'}`,
-        },
-      })
-      .catch((err) => console.warn('[RoomManager] Notification de rendez-vous non envoyée:', err));
-  }
-
-  private static async validateAppointmentPlayer(client: ConnectedClient, msg: ClientMessage): Promise<boolean> {
-    if (msg.isGuest || !this.isVerifiedGooglePlayer(client)) {
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'AUTH_REQUIRED', error: 'Connecte-toi avec Google pour utiliser les rendez-vous.' });
-      return false;
-    }
-    if (!(await this.ensureAppointmentsLoaded())) {
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Les rendez-vous sont indisponibles pour le moment. Réessaie.' });
-      return false;
-    }
-    return true;
-  }
-
-  public static async handleCreateAppointment(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const refuse = (error: string) => this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error });
-    if (!(await this.validateAppointmentPlayer(client, msg))) return;
-    const uid = client.playerId;
-    const mode = normalizeSearchMode(msg.searchMode);
-    if (!mode) return refuse('Ton rendez-vous n\'a pas pu être créé. Réessaie.');
-    const sanction = this.getActivePlayerSanction(uid);
-    if (sanction && (sanction.status === 'BANNED' || sanction.sanctionType === 'TEMP_BAN' || sanction.sanctionType === 'PERM_BAN')) {
-      return refuse('Tu ne peux pas proposer de rendez-vous pour le moment.');
-    }
-    if (this.engineConfig.isMaintenanceMode) return refuse('Le jeu est en maintenance. Réessaie plus tard.');
-    if (mode === 'CASH') {
-      const access = await this.getCashRuntime().getAccess().catch(() => ({ open: false }));
-      if (!access.open || !(await this.mayUseCashSearch(uid))) return refuse('Kora Cash n\'est pas accessible pour toi pour le moment.');
-    }
-
-    const now = Date.now();
-    const graceMs = this.appointmentGraceMs();
-    const friendIds = await this.getConfirmedFriendIds(uid);
-    const checked = validateNewAppointment({
-      nowMs: now,
-      startsAt: msg.startsAt,
-      minLeadMs: Number(this.engineConfig.appointmentMinLeadSeconds ?? 120) * 1000,
-      horizonMs: Number(this.engineConfig.appointmentHorizonHours ?? 48) * 3_600_000,
-      organizerId: uid,
-      requestedInvitees: msg.inviteeIds,
-      friendIds,
-      openToAlerts: msg.openToAlerts === true,
-      activeCount: [...this.appointments.values()].filter((a) => a.organizerId === uid && !isAppointmentOver(a, now, graceMs)).length,
-      maxActive: Number(this.engineConfig.appointmentMaxActivePerPlayer ?? 3),
-      maxInvitees: Number(this.engineConfig.appointmentMaxInvitees ?? 10),
-    });
-    if (checked.ok === false) return refuse(refusalMessage(checked.reason));
-
-    const presence = this.userPresences.get(uid);
-    const clean = (raw: unknown, fallback: string, max: number) => (typeof raw === 'string' ? raw : fallback).replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, max) || fallback;
-    const appointment: Appointment = {
-      id: `apt_${randomBytes(6).toString('hex')}`,
-      organizerId: uid,
-      organizerName: clean(msg.playerName || presence?.displayName, 'Un joueur', 40),
-      organizerAvatar: (msg.avatarSeed || presence?.avatarId || 'default').toString().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60) || 'default',
-      mode,
-      startsAt: checked.startsAt,
-      createdAt: now,
-      invitedIds: checked.invitedIds,
-      openToAlerts: msg.openToAlerts === true,
-      yes: [],
-      no: [],
-      preReminderSent: false,
-      startReminderSent: false,
-    };
-    try {
-      await this.appointmentsRuntime.save(appointment);
-    } catch (err) {
-      console.error('[RoomManager] Enregistrement du rendez-vous impossible:', err instanceof Error ? err.message : String(err));
-      return refuse('Ton rendez-vous n\'a pas pu être enregistré. Réessaie.');
-    }
-    this.appointments.set(appointment.id, appointment);
-    this.sendMessage(client.socket, { type: 'NOTIFICATION', notification: 'Rendez-vous proposé.' });
-    await this.notifyAppointmentAudience(appointment);
-    void this.sendAppointmentsTo(uid);
-  }
-
-  /** Prévient les amis invités (même hors ligne) et, si le rendez-vous est ouvert, les joueurs en ligne qui ont activé les alertes. */
-  private static async notifyAppointmentAudience(a: Appointment): Promise<void> {
-    try {
-      const now = Date.now();
-      const candidates = this.presenceCandidates(now).map((c) => (a.openToAlerts ? c : { ...c, searchAlerts: undefined }));
-      const picked = selectRecipients({
-        callerId: a.organizerId,
-        friendIds: new Set(a.invitedIds),
-        candidates,
-        offlineFriendIds: a.invitedIds,
-        max: Number(this.engineConfig.searchCallMaxRecipients ?? 20),
-      });
-      const myBlocked = await this.getBlockedIds(a.organizerId);
-      await Promise.all(
-        picked.map(async ({ userId: rid }) => {
-          try {
-            if (myBlocked.has(rid) || (await this.getBlockedIds(rid)).has(a.organizerId)) return;
-            if (a.mode === 'CASH' && !(await this.mayUseCashSearch(rid))) return;
-            void this.sendAppointmentsTo(rid);
-            this.appointmentPush(rid, `📅 ${a.organizerName} propose une partie`, `${describeDelay(a.startsAt - now)}${a.mode === 'CASH' ? ' · Kora Cash, argent réel, 18 ans et plus' : ''}. Ouvre Social pour répondre.`, a, `apt-${a.id}`);
-          } catch (err) {
-            console.warn('[RoomManager] Invité de rendez-vous ignoré:', err instanceof Error ? err.message : String(err));
-          }
-        })
-      );
-    } catch (err) {
-      console.error('[RoomManager] Notification des rendez-vous impossible:', err instanceof Error ? err.message : String(err));
-    }
-  }
-
-  public static async handleRespondAppointment(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const gone = () => this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Ce rendez-vous n\'est plus disponible.' });
-    if (!(await this.validateAppointmentPlayer(client, msg))) return;
-    const uid = client.playerId;
-    const a = typeof msg.appointmentId === 'string' ? this.appointments.get(msg.appointmentId) : undefined;
-    const answer = normalizeAnswer(msg.answer);
-    if (!a || !answer || a.organizerId === uid || isAppointmentOver(a, Date.now(), this.appointmentGraceMs())) return gone();
-
-    const visible = (await this.buildAppointmentViewsFor(uid)).some((v) => v.id === a.id);
-    if (!visible) return gone();
-
-    const presence = this.userPresences.get(uid);
-    const participant = {
-      userId: uid,
-      displayName: (msg.playerName || presence?.displayName || 'Un joueur').toString().replace(/[\u0000-\u001f\u007f<>]/g, '').trim().slice(0, 40) || 'Un joueur',
-      avatarId: (msg.avatarSeed || presence?.avatarId || 'default').toString().replace(/[^A-Za-z0-9_.:-]/g, '').slice(0, 60) || 'default',
-    };
-    const next = applyAnswer(a, participant, answer);
-    if (!next) {
-      if (answer === 'YES' && !a.yes.some((p) => p.userId === uid)) {
-        this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Ce rendez-vous est complet.' });
-      } else {
-        void this.sendAppointmentsTo(uid);
-      }
-      return;
-    }
-    try {
-      await this.appointmentsRuntime.save(next);
-    } catch (err) {
-      console.error('[RoomManager] Enregistrement de la réponse impossible:', err instanceof Error ? err.message : String(err));
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Ta réponse n\'a pas pu être enregistrée. Réessaie.' });
-      return;
-    }
-    this.appointments.set(next.id, next);
-    void this.sendAppointmentsTo(uid);
-    void this.sendAppointmentsTo(next.organizerId);
-    if (answer === 'YES') {
-      this.appointmentPush(next.organizerId, `📅 ${participant.displayName} sera là`, `${describeDelay(next.startsAt - Date.now())}. Ouvre Social pour voir qui vient.`, next, `apt-yes-${next.id}`);
-    }
-  }
-
-  public static async handleCancelAppointment(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    if (!(await this.validateAppointmentPlayer(client, msg))) return;
-    const a = typeof msg.appointmentId === 'string' ? this.appointments.get(msg.appointmentId) : undefined;
-    if (!a || a.organizerId !== client.playerId) {
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Ce rendez-vous n\'est plus disponible.' });
-      return;
-    }
-    try {
-      await this.appointmentsRuntime.remove(a.id);
-    } catch (err) {
-      console.error('[RoomManager] Annulation du rendez-vous impossible:', err instanceof Error ? err.message : String(err));
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'GENERIC', error: 'Le rendez-vous n\'a pas pu être annulé. Réessaie.' });
-      return;
-    }
-    this.appointments.delete(a.id);
-    const concerned = new Set<string>([a.organizerId, ...a.invitedIds, ...a.yes.map((p) => p.userId)]);
-    concerned.forEach((id) => void this.sendAppointmentsTo(id));
-    for (const p of a.yes) {
-      this.appointmentPush(p.userId, `📅 Rendez-vous annulé`, `${a.organizerName} a annulé la partie prévue.`, a, `apt-cancel-${a.id}`);
-    }
+  public static handleCancelAppointment(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleCancelAppointmentImpl(this.getSocialContext(), client, msg);
   }
 
   /** Une fois par minute : retire les rendez-vous finis, envoie les rappels dus (organisateur et joueurs ayant répondu oui). */
-  private static async runAppointmentTick(now: number): Promise<void> {
-    if (!(await this.ensureAppointmentsLoaded())) return;
-    const graceMs = this.appointmentGraceMs();
-    for (const [id, a] of this.appointments) {
-      if (isAppointmentOver(a, now, graceMs)) {
-        this.appointments.delete(id);
-        void this.appointmentsRuntime.remove(id).catch((err) => console.warn('[RoomManager] Suppression d\'un rendez-vous fini impossible:', err instanceof Error ? err.message : String(err)));
-      }
-    }
-    const leadMs = Number(this.engineConfig.appointmentReminderLeadMinutes ?? 10) * 60_000;
-    for (const due of dueReminders(this.appointments.values(), now, leadMs)) {
-      const a = this.appointments.get(due.id);
-      if (!a) continue;
-      const updated: Appointment = { ...a, preReminderSent: true, startReminderSent: a.startReminderSent || due.kind === 'START' };
-      this.appointments.set(a.id, updated);
-      void this.appointmentsRuntime.save(updated).catch((err) => console.warn('[RoomManager] Rappel de rendez-vous non enregistré:', err instanceof Error ? err.message : String(err)));
-      const people = [a.organizerId, ...a.yes.map((p) => p.userId)];
-      const isStart = due.kind === 'START';
-      for (const uid of people) {
-        const title = isStart ? '📅 C\'est l\'heure !' : `📅 Ta partie commence ${describeDelay(a.startsAt - now)}`;
-        const body = isStart ? 'Ouvre Social pour retrouver tes joueurs et ouvrir la table.' : `Rendez-vous avec ${uid === a.organizerId ? 'tes amis' : a.organizerName}. Prépare-toi.`;
-        const open = this.clients.get(uid);
-        if (open && open.socket.readyState === WebSocket.OPEN) this.sendMessage(open.socket, { type: 'NOTIFICATION', notification: `${title} ${body}` });
-        this.appointmentPush(uid, title, body, updated, `apt-${due.kind}-${a.id}`);
-      }
-    }
+  private static runAppointmentTick(now: number): Promise<void> {
+    return runAppointmentTickImpl(this.getSocialContext(), now);
   }
 
-  public static async handleSendDirectInvite(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    if (msg.isGuest || !this.isVerifiedGooglePlayer(client)) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'JOIN_REFUSED',
-        error: "Connexion Google requise : connecte-toi pour inviter un joueur.",
-      });
-      return;
-    }
-
-    if (!msg.targetPlayerId || !msg.roomCode) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'GENERIC',
-        error: 'L\'invitation n\'a pas pu être envoyée. Réessaie.',
-      });
-      return;
-    }
-
-    // 1. Protection Auto-invitation (SELF_INVITE)
-    if (msg.targetPlayerId === client.playerId) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'SELF_INVITE',
-        error: 'Tu ne peux pas t\'inviter toi-même.',
-      });
-      return;
-    }
-
-    // 2. Protection Sanction Fair-Play sur l'expéditeur (BANNED)
-    const serverSanction = this.getActivePlayerSanction(client.playerId);
-    const effectiveSanction = serverSanction ? {
-      type: serverSanction.sanctionType || (serverSanction.status === 'BANNED' ? 'TEMP_BAN' : undefined),
-      reason: serverSanction.bannedReason || 'Sanction Fair-Play active',
-      expiresAt: serverSanction.banExpiresAt,
-      active: true,
-    } : (msg.fairPlaySanction && msg.fairPlaySanction.active ? msg.fairPlaySanction : null);
-
-    if (effectiveSanction && effectiveSanction.active) {
-      if (effectiveSanction.type === 'TEMP_BAN' || effectiveSanction.type === 'PERM_BAN') {
-        const isStillActive = !effectiveSanction.expiresAt || Date.now() < effectiveSanction.expiresAt;
-        if (isStillActive) {
-          const remainingMinutes = effectiveSanction.expiresAt ? Math.ceil((effectiveSanction.expiresAt - Date.now()) / 60000) : 0;
-          this.sendMessage(client.socket, {
-            type: 'ERROR',
-            errorCode: 'BANNED',
-            error: `🚫 Accès refusé par le Fair-Play (${effectiveSanction.type}) : ${effectiveSanction.reason}${
-              remainingMinutes > 0 ? ` (expire dans ${remainingMinutes} min)` : ''
-            }`,
-          });
-          return;
-        }
-      }
-    }
-
-    const room = this.rooms.get(msg.roomCode);
-    if (!room) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'ROOM_NOT_FOUND',
-        error: 'Salon introuvable pour envoyer l\'invitation.',
-      });
-      return;
-    }
-
-    if (client.roomCode !== msg.roomCode || !(room.players || []).some((p) => p.id === client.playerId)) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'FORBIDDEN',
-        error: 'Tu ne peux inviter que dans une table où tu es assis.',
-      });
-      return;
-    }
-
-    if (room.status !== 'LOBBY') {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'GENERIC',
-        error: 'Cette partie a déjà commencé : on ne peut plus y inviter.',
-      });
-      return;
-    }
-
-    // 3. Protection Liste de blocage bi-directionnelle (BLOCKED)
-    let isBlocked = false;
-    try {
-      const senderDocRef = doc(db, 'blocked_players', client.playerId);
-      const targetDocRef = doc(db, 'blocked_players', msg.targetPlayerId);
-
-      const [senderSnap, targetSnap] = await Promise.all([
-        getDoc(senderDocRef),
-        getDoc(targetDocRef),
-      ]);
-
-      if (senderSnap.exists()) {
-        const senderBlocked = (senderSnap.data()?.blockedUserIds as string[]) || [];
-        if (senderBlocked.includes(msg.targetPlayerId)) {
-          isBlocked = true;
-        }
-      }
-
-      if (!isBlocked && targetSnap.exists()) {
-        const targetBlocked = (targetSnap.data()?.blockedUserIds as string[]) || [];
-        if (targetBlocked.includes(client.playerId)) {
-          isBlocked = true;
-        }
-      }
-    } catch (err) {
-      console.error('[RoomManager] Erreur lors de la vérification des blocages:', err);
-    }
-
-    if (isBlocked) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'BLOCKED',
-        error: 'Impossible d\'envoyer l\'invitation à ce joueur.',
-      });
-      return;
-    }
-
-    // 3 bis. Le destinataire accepte-t-il cette invitation ? Un seul message de refus, quelle qu'en soit la raison :
-    // on ne révèle ni un réglage de visibilité, ni une pause ou une exclusion Kora Cash.
-    const unavailable = () =>
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'GENERIC',
-        error: 'Ce joueur ne peut pas recevoir ton invitation pour le moment.',
-      });
-
-    if (!isGoogleUserId(msg.targetPlayerId)) {
-      unavailable();
-      return;
-    }
-    const targetSettings = await this.loadPresenceSettings(msg.targetPlayerId);
-    if (!targetSettings) {
-      unavailable();
-      return;
-    }
-    if (targetSettings.hidden || targetSettings.friendsOnlyInvites) {
-      const targetFriends = await this.getConfirmedFriendIds(msg.targetPlayerId);
-      if (!mayReceiveInvite(targetSettings, targetFriends.has(client.playerId))) {
-        unavailable();
-        return;
-      }
-    }
-    if (room.cash) {
-      // Table d'argent réel : l'hôte doit y être assis, et l'invité doit pouvoir s'y asseoir (18 ans confirmés, ni pause ni exclusion).
-      try {
-        const runtime = this.getCashRuntime();
-        const access = await runtime.getAccess();
-        const targetOk = access.open && room.cash.seats[client.playerId]?.open === true && (await runtime.hasConsent(msg.targetPlayerId)) && (await runtime.checkEntry(msg.targetPlayerId)) === null;
-        if (!targetOk) {
-          unavailable();
-          return;
-        }
-      } catch (err) {
-        console.warn('[RoomManager] Contrôle de l\'invitation Kora Cash impossible:', err instanceof Error ? err.message : String(err));
-        unavailable();
-        return;
-      }
-    }
-
-    // 4. Protection Limitation de fréquence / Anti-Spam (RATE_LIMITED)
-    const now = Date.now();
-    let existingPendingInvite = false;
-    for (const invite of this.pendingInvitations.values()) {
-      if (
-        invite.fromUserId === client.playerId &&
-        invite.toUserId === msg.targetPlayerId &&
-        invite.status === 'PENDING' &&
-        invite.expiresAt > now
-      ) {
-        existingPendingInvite = true;
-        break;
-      }
-    }
-
-    if (existingPendingInvite) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'RATE_LIMITED',
-        error: 'Une invitation est déjà en cours avec ce joueur.',
-      });
-      return;
-    }
-
-    const inviteCooldownSeconds = Number(this.engineConfig.directInviteCooldownSeconds ?? 30);
-    const invitePairKey = `${client.playerId}_${msg.targetPlayerId}`;
-    const lastInviteTime = this.lastDirectInviteTimestamps.get(invitePairKey) || 0;
-    const elapsedSeconds = (now - lastInviteTime) / 1000;
-    if (elapsedSeconds < inviteCooldownSeconds) {
-      const remainingSeconds = Math.ceil(inviteCooldownSeconds - elapsedSeconds);
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'RATE_LIMITED',
-        error: `Patiente ${remainingSeconds} seconde${remainingSeconds > 1 ? 's' : ''} avant de réinviter ce joueur.`,
-      });
-      return;
-    }
-
-    const quotaMax = Number(this.engineConfig.directInviteMaxPerHour ?? 10);
-    // delay-ok: fenêtre de l'unité « par heure » du plafond d'invitations (le plafond lui-même est réglable dans katika)
-    const quota = checkInviteQuota(this.directInviteSendLog.get(client.playerId) || [], now, quotaMax, 3600000);
-    if (!quota.allowed) {
-      const minutes = Math.max(1, Math.ceil(quota.retryAfterMs / 60000));
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'RATE_LIMITED',
-        error: `Tu as déjà envoyé ${quotaMax} invitations cette heure. Réessaie dans ${minutes} minute${minutes > 1 ? 's' : ''}.`,
-      });
-      return;
-    }
-
-    const targetClient = this.clients.get(msg.targetPlayerId);
-    const inviteId = 'inv_' + Math.random().toString(36).substring(2, 9) + Date.now().toString(36);
-    const fromName = msg.playerName || room.hostName || 'Un joueur';
-    const invitation: GameInvitation = {
-      id: inviteId,
-      fromUserId: client.playerId,
-      fromUserName: fromName,
-      fromUserAvatar: msg.avatarSeed || 'host',
-      toUserId: msg.targetPlayerId,
-      roomCode: msg.roomCode,
-      baseBet: room.baseBet,
-      ...(room.cash ? { cash: true, rakePercent: room.cash.rakePercent } : { initialCapital: room.initialCapital }),
-      status: 'PENDING',
-      createdAt: now,
-      expiresAt: now + Number(this.engineConfig.directInviteLifetimeSeconds ?? 120) * 1000,
-    };
-
-    this.pendingInvitations.set(inviteId, invitation);
-    this.lastDirectInviteTimestamps.set(invitePairKey, now);
-    this.directInviteSendLog.set(client.playerId, [...quota.kept, now]);
-
-    let deliveredViaWs = false;
-    // 1. Forward invitation via active WebSocket if online
-    if (targetClient && targetClient.socket.readyState === WebSocket.OPEN) {
-      this.sendMessage(targetClient.socket, {
-        type: 'DIRECT_INVITE_RECEIVED',
-        invitation,
-        timestamp: Date.now(),
-      });
-      deliveredViaWs = true;
-    }
-
-    // 2. Dispatch Web Push Notification (PWA / Mobile / Background)
-    pushService.sendNotificationToUser(msg.targetPlayerId, {
-      title: room.cash ? `🃏 ${fromName} t'invite à une table Kora Cash` : `🃏 ${fromName} te lance un défi !`,
-      body: room.cash
-        ? `Table #${msg.roomCode} · Mise ${room.baseBet} FCFA · argent réel, 18 ans et plus.`
-        : `Table #${msg.roomCode} · ${room.baseBet} jetons · ça part dans 2 min.`,
-      icon: '/icon-192.png',
-      badge: '/badge-96.png',
-      tag: `invite-${inviteId}`,
-      data: {
-        type: 'INVITATION',
-        roomCode: msg.roomCode,
-        inviteId,
-        fromUserId: client.playerId,
-        fromUserName: fromName,
-        expiresAt: invitation.expiresAt,
-        url: room.cash ? buildCashGameUrl(msg.roomCode) : buildGameUrl(msg.roomCode),
-      },
-    }).catch((err) => {
-      console.warn('[RoomManager] Web Push dispatch notice:', err);
-    });
-
-    // Acknowledge to sender
-    this.sendMessage(client.socket, {
-      type: 'NOTIFICATION',
-      notification: deliveredViaWs
-        ? `Invitation transmise à ton contact pour le salon ${msg.roomCode}.`
-        : `Invitation envoyée par notification pour le salon ${msg.roomCode}.`,
-    });
+  public static handleSendDirectInvite(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleSendDirectInviteImpl(this.getSocialContext(), client, msg);
   }
 
   public static handleRespondDirectInvite(client: ConnectedClient, msg: ClientMessage): void {
-    if (!msg.inviteId) return;
-    const invite = this.pendingInvitations.get(msg.inviteId);
-    if (!invite) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'INVITE_EXPIRED',
-        error: 'Cette invitation a expiré ou n\'existe plus.',
-      });
-      return;
-    }
-
-    // Seul le destinataire répond, et seulement tant que l'invitation est valable.
-    if (invite.toUserId !== client.playerId) return;
-    if (invite.expiresAt <= Date.now()) {
-      this.pendingInvitations.delete(msg.inviteId);
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'INVITE_EXPIRED',
-        error: 'Cette invitation a expiré ou n\'existe plus.',
-      });
-      return;
-    }
-
-    invite.status = msg.agree ? 'ACCEPTED' : 'DECLINED';
-    this.pendingInvitations.delete(msg.inviteId);
-
-    // Notify sender of response
-    const senderClient = this.clients.get(invite.fromUserId);
-    if (senderClient && senderClient.socket.readyState === WebSocket.OPEN) {
-      this.sendMessage(senderClient.socket, {
-        type: 'INVITE_FEEDBACK',
-        inviteFeedback: {
-          inviteId: invite.id,
-          agree: !!msg.agree,
-          responderName: msg.playerName || 'Ton invité',
-          roomCode: invite.roomCode,
-        },
-        timestamp: Date.now(),
-      });
-    }
-
-    // Table Kora Cash : pas d'entrée automatique. L'invité passe par la page d'invitation Cash (mise, commission, 18 ans,
-    // choix de son entrée) et le serveur reste seul juge de son siège.
-    if (msg.agree && !invite.cash) {
-      this.handleJoinRoom(client, {
-        type: 'JOIN_ROOM',
-        playerId: client.playerId,
-        playerName: msg.playerName,
-        avatarSeed: msg.avatarSeed,
-        roomCode: invite.roomCode,
-        confirmLeaveCurrent: msg.confirmLeaveCurrent,
-      });
-    }
+    handleRespondDirectInviteImpl(this.getSocialContext(), client, msg);
   }
 
   public static handleQuickMatchRequest(client: ConnectedClient, msg: ClientMessage): void {

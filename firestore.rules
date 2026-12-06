@@ -451,9 +451,9 @@ service cloud.firestore {
       allow write: if false;
     }
 
-    // Abonnements Web Push (lecture/écriture par le serveur avec le SDK client : à migrer au lot 4)
+    // Abonnements Web Push : gérés uniquement par le serveur (SDK admin).
     match /push_subscriptions/{subscriptionId} {
-      allow read, write: if true;
+      allow read, write: if false;
     }
 
     // Présence en ligne
@@ -469,9 +469,9 @@ service cloud.firestore {
       allow update, delete: if isAdmin();
     }
 
-    // Joueurs bloqués
+    // Joueurs bloqués : accès réservé au joueur concerné ou à l'admin (le serveur lit via le SDK admin).
     match /blocked_players/{userId} {
-      allow read: if true;
+      allow read: if isUser(userId) || isAdmin();
       allow write: if isUser(userId) || isAdmin();
     }
 

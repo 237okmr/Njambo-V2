@@ -136,7 +136,7 @@ export async function getProtectionView(uid: string) {
 
 export async function setPersonalLimit(uid: string, kind: LimitKind, value: unknown): Promise<{ delayed: boolean }> {
   const settings = await getProtectionSettings();
-  return mutatePlayer(uid, (player) => {
+  return mutatePlayer<{ delayed: boolean }>(uid, (player) => {
     const change = changePersonalLimit(player, kind, value, settings, Date.now());
     if (change.ok === false) return { error: change.error };
     return { patch: change.patch, result: { delayed: change.delayed } };

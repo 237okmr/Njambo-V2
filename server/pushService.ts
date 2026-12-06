@@ -1,16 +1,8 @@
 import webpush from 'web-push';
 import crypto from 'crypto';
 import { recordPushOutcome } from './rooms/connectionMetrics';
-import { db } from '../src/lib/firebase';
-import {
-  collection,
-  doc,
-  setDoc,
-  deleteDoc,
-  getDocs,
-  query,
-  where,
-} from 'firebase/firestore';
+import { getFirebaseAdminAppDb } from './firebaseAdmin';
+import { recordServerReads } from './katika/readBudget';
 
 export interface PushSubscriptionData {
   endpoint: string;
@@ -173,19 +165,109 @@ export interface PushPayload {
   };
 }
 
-function getSubscriptionId(userId: string, endpoint: string): string {
+export function getSubscriptionId(userId: string, endpoint: string): string {
   const hash = crypto.createHash('sha256').update(endpoint).digest('hex');
   return `${userId}_${hash.slice(0, 32)}`;
 }
+
+export interface PushSubscriptionStore {
+  save(docId: string, record: UserSubscriptionRecord): Promise<void>;
+  mergePreferences(docId: string, preferences: ServerPushPreferences): Promise<void>;
+  remove(docId: string): Promise<void>;
+  listByUser(userId: string): Promise<UserSubscriptionRecord[]>;
+  listAll(): Promise<UserSubscriptionRecord[]>;
+}
+
+const PUSH_COLLECTION = 'push_subscriptions';
+
+function toSubscriptionRecord(raw: unknown): UserSubscriptionRecord | null {
+  const data = raw && typeof raw === 'object' ? (raw as Record<string, any>) : null;
+  if (!data || typeof data.userId !== 'string' || !data.subscription?.endpoint) return null;
+  return {
+    userId: data.userId,
+    userName: data.userName,
+    subscription: data.subscription,
+    createdAt: data.createdAt,
+    userAgent: data.userAgent,
+    preferences: data.preferences,
+  };
+}
+
+export const firestorePushStore: PushSubscriptionStore = {
+  async save(docId, record) {
+    await getFirebaseAdminAppDb().collection(PUSH_COLLECTION).doc(docId).set(record);
+  },
+  async mergePreferences(docId, preferences) {
+    await getFirebaseAdminAppDb().collection(PUSH_COLLECTION).doc(docId).set({ preferences }, { merge: true });
+  },
+  async remove(docId) {
+    await getFirebaseAdminAppDb().collection(PUSH_COLLECTION).doc(docId).delete();
+  },
+  async listByUser(userId) {
+    const snapshot = await getFirebaseAdminAppDb()
+      .collection(PUSH_COLLECTION)
+      .where('userId', '==', userId)
+      .get();
+    recordServerReads(snapshot.size || 1);
+    const out: UserSubscriptionRecord[] = [];
+    snapshot.docs.forEach((d) => {
+      const rec = toSubscriptionRecord(d.data());
+      if (rec) out.push(rec);
+    });
+    return out;
+  },
+  async listAll() {
+    const snapshot = await getFirebaseAdminAppDb().collection(PUSH_COLLECTION).get();
+    recordServerReads(snapshot.size || 1);
+    const out: UserSubscriptionRecord[] = [];
+    snapshot.docs.forEach((d) => {
+      const rec = toSubscriptionRecord(d.data());
+      if (rec) out.push(rec);
+    });
+    return out;
+  },
+};
+
+export type PushNotificationSender = (
+  subscription: PushSubscriptionData,
+  payload: string,
+  options: webpush.RequestOptions
+) => Promise<unknown>;
+
+const defaultPushSender: PushNotificationSender = (subscription, payload, options) =>
+  webpush.sendNotification(subscription as any, payload, options);
 
 class PushService {
   private vapidPublicKey: string = '';
   private vapidPrivateKey: string = '';
   private vapidPersistent: boolean = false;
   private subscriptions: Map<string, UserSubscriptionRecord[]> = new Map(); // userId -> subscriptions (In-memory fallback cache)
+  private store: PushSubscriptionStore = firestorePushStore;
+  private sender: PushNotificationSender = defaultPushSender;
+  private persistenceEnabled: boolean = false;
 
   constructor() {
     this.initVapidKeys();
+  }
+
+  public enableFirestorePersistence(): void {
+    this.persistenceEnabled = true;
+  }
+
+  private isStoreActive(): boolean {
+    return this.store !== firestorePushStore || this.persistenceEnabled;
+  }
+
+  public setStoreForTest(store: PushSubscriptionStore | null): void {
+    this.store = store ?? firestorePushStore;
+  }
+
+  public setSenderForTest(sender: PushNotificationSender | null): void {
+    this.sender = sender ?? defaultPushSender;
+  }
+
+  public clearMemoryForTest(): void {
+    this.subscriptions.clear();
   }
 
   private initVapidKeys() {
@@ -242,17 +324,19 @@ class PushService {
     }
 
     const prefs: ServerPushPreferences = { ...DEFAULT_SERVER_PUSH_PREFERENCES, ...(preferences || {}) };
+    const now = Date.now();
+    const record: UserSubscriptionRecord = {
+      userId,
+      userName: userName || 'Anonyme',
+      subscription,
+      createdAt: now,
+      userAgent: userAgent || '',
+      preferences: prefs,
+    };
 
-    if (db) {
-      const docId = getSubscriptionId(userId, subscription.endpoint);
-      setDoc(doc(db, 'push_subscriptions', docId), {
-        userId,
-        userName: userName || 'Anonyme',
-        subscription,
-        createdAt: Date.now(),
-        userAgent: userAgent || '',
-        preferences: prefs,
-      }).catch((err: any) => {
+    const docId = getSubscriptionId(userId, subscription.endpoint);
+    if (this.isStoreActive()) {
+      this.store.save(docId, record).catch((err: any) => {
         console.error(`[PushService] Failed to save push subscription to Firestore for user ${userId}:`, err);
       });
     }
@@ -260,7 +344,7 @@ class PushService {
     // Miroir mémoire (repli si Firestore est indisponible)
     const existing = this.subscriptions.get(userId) || [];
     const filtered = existing.filter((s) => s.subscription.endpoint !== subscription.endpoint);
-    filtered.push({ userId, userName, subscription, createdAt: Date.now(), userAgent, preferences: prefs });
+    filtered.push({ userId, userName, subscription, createdAt: now, userAgent, preferences: prefs });
     this.subscriptions.set(userId, filtered);
     return true;
   }
@@ -277,9 +361,9 @@ class PushService {
     };
     if (record) record.preferences = merged;
 
-    if (db) {
+    if (this.isStoreActive()) {
       const docId = getSubscriptionId(userId, endpoint);
-      setDoc(doc(db, 'push_subscriptions', docId), { preferences: merged }, { merge: true }).catch((err: any) => {
+      this.store.mergePreferences(docId, merged).catch((err: any) => {
         console.error('[PushService] Failed to update push preferences:', err);
       });
     }
@@ -287,9 +371,10 @@ class PushService {
   }
 
   public removeSubscription(userId: string, endpoint: string): boolean {
-    if (db) {
+    if (this.isStoreActive()) {
       const docId = getSubscriptionId(userId, endpoint);
-      deleteDoc(doc(db, 'push_subscriptions', docId))
+      this.store
+        .remove(docId)
         .then(() => {
           console.log(`[PushService] Deleted push subscription from Firestore for user ${userId}`);
         })
@@ -317,21 +402,9 @@ class PushService {
   ): Promise<{ success: number; failed: number; deferred: number }> {
     let userSubs: UserSubscriptionRecord[] = [];
 
-    if (db) {
+    if (this.isStoreActive()) {
       try {
-        const q = query(collection(db, 'push_subscriptions'), where('userId', '==', userId));
-        const snapshot = await getDocs(q);
-        userSubs = snapshot.docs.map((d) => {
-          const data = d.data();
-          return {
-            userId: data.userId,
-            userName: data.userName,
-            subscription: data.subscription,
-            createdAt: data.createdAt,
-            userAgent: data.userAgent,
-            preferences: data.preferences,
-          } as UserSubscriptionRecord;
-        });
+        userSubs = await this.store.listByUser(userId);
       } catch (err) {
         console.error(`[PushService] Failed to load push subscriptions from Firestore for user ${userId}, falling back to memory:`, err);
         userSubs = this.subscriptions.get(userId) || [];
@@ -386,7 +459,7 @@ class PushService {
       }
 
       try {
-        await webpush.sendNotification(record.subscription as any, payloadString, {
+        await this.sender(record.subscription, payloadString, {
           TTL: policy.ttl,
           urgency: policy.urgency,
           topic: sanitizeTopic(payload.tag),
@@ -410,10 +483,10 @@ class PushService {
 
     // Clean up expired subscriptions
     if (invalidEndpoints.length > 0) {
-      if (db) {
+      if (this.isStoreActive()) {
         for (const endpoint of invalidEndpoints) {
           const docId = getSubscriptionId(userId, endpoint);
-          deleteDoc(doc(db, 'push_subscriptions', docId)).catch(() => {});
+          this.store.remove(docId).catch(() => {});
         }
       }
 
@@ -436,25 +509,11 @@ class PushService {
     let totalSuccess = 0;
     let totalFailed = 0;
 
-    if (db) {
+    if (this.isStoreActive()) {
       try {
-        const snapshot = await getDocs(collection(db, 'push_subscriptions'));
-        const userSubsMap = new Map<string, UserSubscriptionRecord[]>();
-        snapshot.docs.forEach((d) => {
-          const data = d.data();
-          const record = {
-            userId: data.userId,
-            userName: data.userName,
-            subscription: data.subscription,
-            createdAt: data.createdAt,
-            userAgent: data.userAgent,
-          } as UserSubscriptionRecord;
-          const list = userSubsMap.get(record.userId) || [];
-          list.push(record);
-          userSubsMap.set(record.userId, list);
-        });
-
-        for (const userId of userSubsMap.keys()) {
+        const allSubs = await this.store.listAll();
+        const userIds = new Set(allSubs.map((r) => r.userId).filter(Boolean));
+        for (const userId of userIds) {
           const res = await this.sendNotificationToUser(userId, payload);
           totalSuccess += res.success;
           totalFailed += res.failed;
