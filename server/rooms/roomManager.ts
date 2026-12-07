@@ -33,22 +33,25 @@ import { APP_VERSION } from '../../src/version';
 import { verifyFirebaseIdToken, getFirebaseAdminAppDb } from '../firebaseAdmin';
 import { randomBytes } from 'crypto';
 import { FreeOpenTable, OpenTableRoomView, buildCashOpenLevels, buildFreeOpenTables } from './openTablesRules';
-import { CashLedgerError } from '../cash/cashTypes';
-import type { CashTableBook } from '../cash/cashTables';
 import { getCashTablesAccess, getLiveCashTableBook, hasCashTableConsent } from '../cash/cashTableStore';
-import { CashTableSettings, buyInRangeFor, isValidCapacity, validateBuyIn, validateRebuy } from '../cash/cashTableRules';
-import { CashTablePreview, buildCashTablePreview } from '../cash/cashInvitePreview';
-import { PartiePairOutcome, pairOutcomesFromResult } from '../cash/protectionRules';
 import { checkTableEntryAllowed, recordPartieOutcomes } from '../cash/protectionStore';
+import type { CashTableContext, CashTableRuntime } from '../cash/cashTableContext';
+import {
+  getCashSeatRoomCode as getCashSeatRoomCodeImpl,
+  previewCashTable as previewCashTableImpl,
+  isCashTableLive as isCashTableLiveImpl,
+  listCashTables as listCashTablesImpl,
+  handleCashTableOpen as handleCashTableOpenImpl,
+  closeCashSeat as closeCashSeatImpl,
+  settleCashPartie as settleCashPartieImpl,
+  releaseBrokeCashSeats as releaseBrokeCashSeatsImpl,
+  pushTableEmote as pushTableEmoteImpl,
+  reconcileCashTable as reconcileCashTableImpl,
+  leaveCashTable as leaveCashTableImpl,
+  handleCashTableRebuy as handleCashTableRebuyImpl,
+} from '../cash/cashTableHandlers';
 
-export interface CashTableRuntime {
-  book: CashTableBook;
-  getAccess: () => Promise<{ open: boolean; settings: CashTableSettings }>;
-  hasConsent: (uid: string) => Promise<boolean>;
-  /** Pause, exclusion ou limite de pertes atteinte : message de refus, sinon null. */
-  checkEntry: (uid: string) => Promise<string | null>;
-  recordPartieOutcomes: (outcomes: PartiePairOutcome[]) => Promise<void>;
-}
+export type { CashTableRuntime } from '../cash/cashTableContext';
 import { saveKoraMoment } from './koraMomentStore';
 import { recordMultiplayerPartie } from './gameRecordStore';
 import { recordPresenceSeen } from './presenceDaily';
@@ -1549,422 +1552,78 @@ export class RoomManager {
     this.cashRuntime = runtime;
   }
 
-  private static findOpenCashSeatRoom(uid: string): MultiplayerRoom | null {
-    for (const room of this.rooms.values()) {
-      if (room.cash?.seats[uid]?.open) return room;
-    }
-    return null;
+  private static isVerifiedGooglePlayer(client: ConnectedClient): boolean {
+    return Boolean(client.isAuthenticated && client.authUid === client.playerId && client.authProvider === 'google.com');
+  }
+
+  private static getCashTableContext(): CashTableContext {
+    return {
+      rooms: this.rooms,
+      failedJoinAttempts: this.failedJoinAttempts,
+      pendingCashEntries: this.pendingCashEntries,
+      protocolVersion: this.CURRENT_PROTOCOL_VERSION,
+      serverVersion: this.SERVER_VERSION,
+      getEngineConfig: () => this.engineConfig,
+      getCashRuntime: () => this.getCashRuntime(),
+      sendMessage: (socket, message) => this.sendMessage(socket, message),
+      isVerifiedGooglePlayer: (client) => this.isVerifiedGooglePlayer(client),
+      getActivePlayerSanction: (playerId) => this.getActivePlayerSanction(playerId),
+      getActiveGameForPlayer: (playerId) => this.getActiveGameForPlayer(playerId),
+      removePlayerFromOtherRooms: (playerId, targetRoomCode) => this.removePlayerFromOtherRooms(playerId, targetRoomCode),
+      setRoomPlayerToken: (roomCode, playerId, token) => this.setRoomPlayerToken(roomCode, playerId, token),
+      broadcastRoomState: (roomCode) => this.broadcastRoomState(roomCode),
+      evaluateAutoStart: (roomCode) => this.evaluateAutoStart(roomCode),
+      maskOpponentCards: (room, viewerId) => maskOpponentCards(room, viewerId),
+      forfeitCashPlayer: (room, uid, onChange, state) =>
+        ServerGameEngine.forfeitPlayer(room, uid, onChange, state as ActiveRoomState, true, { notify: false, freezeSeat: true }),
+      advanceCashPartie: (room, onChange, state) =>
+        ServerGameEngine.advanceToNextPartie(room, onChange, state as ActiveRoomState),
+    };
   }
 
   /** Code de la table où ce joueur a encore un siège Cash ouvert. */
   public static getCashSeatRoomCode(uid: string): string | null {
-    return this.findOpenCashSeatRoom(uid)?.id ?? null;
+    return getCashSeatRoomCodeImpl(this.getCashTableContext(), uid);
   }
 
   /**
    * Aperçu en lecture seule d'une table Kora Cash, pour la page d'invitation. Il ne change rien : l'entrée reste
    * décidée par handleCashTableOpen. Mêmes essais limités que l'entrée par code, contre le devinage des codes.
    */
-  public static previewCashTable(uid: string, rawCode: unknown): { limited: boolean; preview: CashTablePreview } {
-    const key = `cash-preview:${uid}`;
-    const now = Date.now();
-    const attemptInfo = this.failedJoinAttempts.get(key);
-    if (attemptInfo && attemptInfo.resetAt > now && attemptInfo.count >= 6) {
-      return { limited: true, preview: { state: 'UNAVAILABLE' } };
-    }
-
-    const code = typeof rawCode === 'string' ? rawCode.trim().toUpperCase() : '';
-    const room = /^[A-Z0-9]{4,6}$/.test(code) ? this.rooms.get(code) : undefined;
-    const preview = buildCashTablePreview(room, uid);
-
-    if (preview.state === 'UNAVAILABLE') {
-      const prev = this.failedJoinAttempts.get(key);
-      if (prev && prev.resetAt > now) {
-        prev.count += 1;
-      } else {
-        this.failedJoinAttempts.set(key, { count: 1, resetAt: now + Number(this.engineConfig.joinCodeAttemptWindowSeconds ?? 20) * 1000 });
-      }
-    } else {
-      this.failedJoinAttempts.delete(key);
-    }
-    return { limited: false, preview };
+  public static previewCashTable(uid: string, rawCode: unknown) {
+    return previewCashTableImpl(this.getCashTableContext(), uid, rawCode);
   }
 
   public static isCashTableLive(tableId: string): boolean {
-    for (const room of this.rooms.values()) {
-      if (room.cash?.tableId === tableId) return true;
-    }
-    return false;
+    return isCashTableLiveImpl(this.getCashTableContext(), tableId);
   }
 
   /** Tables Cash en cours, pour le suivi Katika. */
   public static listCashTables() {
-    const tables: {
-      roomCode: string;
-      tableId: string;
-      status: string;
-      bet: number;
-      isPublic: boolean;
-      rakePercent: number;
-      players: { name: string; capital: number; connected: boolean }[];
-    }[] = [];
-    for (const room of this.rooms.values()) {
-      if (!room.cash || room.cash.closed) continue;
-      const seats = room.cash.seats;
-      tables.push({
-        roomCode: room.id,
-        tableId: room.cash.tableId,
-        status: room.status,
-        bet: room.baseBet,
-        isPublic: room.isPublic !== false,
-        rakePercent: room.cash.rakePercent,
-        players: (room.players || [])
-          .filter((p) => seats[p.id]?.open)
-          .map((p) => ({ name: p.name, capital: p.capital, connected: p.connected !== false })),
-      });
-    }
-    return tables;
+    return listCashTablesImpl(this.getCashTableContext());
   }
 
-  private static sendCashError(client: ConnectedClient, error: string, activeGameRoomCode?: string): void {
-    this.sendMessage(client.socket, {
-      type: 'ERROR',
-      errorCode: activeGameRoomCode ? 'ACTIVE_GAME_IN_PROGRESS' : 'JOIN_REFUSED',
-      error,
-      ...(activeGameRoomCode ? { activeGameRoomCode } : {}),
-    });
-  }
-
-  private static isVerifiedGooglePlayer(client: ConnectedClient): boolean {
-    return Boolean(client.isAuthenticated && client.authUid === client.playerId && client.authProvider === 'google.com');
-  }
-
-  private static async handleCashTableOpen(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    if (!this.isVerifiedGooglePlayer(client)) {
-      this.sendCashError(client, 'Un compte Google est requis pour jouer à une table Kora Cash.');
-      return;
-    }
-    const uid = client.playerId;
-    if (this.pendingCashEntries.has(uid)) {
-      this.sendCashError(client, 'Ta demande précédente est encore en cours.');
-      return;
-    }
-    this.pendingCashEntries.add(uid);
-    try {
-      await this.openCashSeat(client, uid, msg);
-    } catch (err) {
-      console.error('[KoraCash] Entrée à une table impossible.', err instanceof Error ? err.message : String(err));
-      this.sendCashError(client, err instanceof CashLedgerError ? err.message : 'Entrée à la table impossible pour le moment.');
-    } finally {
-      this.pendingCashEntries.delete(uid);
-    }
-  }
-
-  private static async openCashSeat(client: ConnectedClient, uid: string, msg: ClientMessage): Promise<void> {
-    const request = msg.cashTable;
-    if (!request) return;
-    const runtime = this.getCashRuntime();
-
-    const { open, settings } = await runtime.getAccess();
-    if (!open) {
-      this.sendCashError(client, 'Les tables Kora Cash sont fermées pour le moment.');
-      return;
-    }
-    if (this.engineConfig.isMaintenanceMode) {
-      this.sendCashError(client, 'Accès restreint : ' + this.engineConfig.maintenanceNotice);
-      return;
-    }
-    const sanction = this.getActivePlayerSanction(uid);
-    if (sanction && (sanction.status === 'BANNED' || sanction.sanctionType === 'TEMP_BAN' || sanction.sanctionType === 'PERM_BAN')) {
-      this.sendCashError(client, `Accès refusé par le Fair-Play : ${sanction.bannedReason || 'sanction active'}.`);
-      return;
-    }
-    if (!(await runtime.hasConsent(uid))) {
-      this.sendCashError(client, 'Confirme d’abord que tu as 18 ans et que tu joues de l’argent réel.');
-      return;
-    }
-    const entryRefusal = await runtime.checkEntry(uid);
-    if (entryRefusal) {
-      this.sendCashError(client, entryRefusal);
-      return;
-    }
-
-    const playerName = msg.playerName?.trim() || 'Joueur';
-    if (playerName.toLowerCase() === 'katika') {
-      this.sendCashError(client, "Le pseudonyme 'Katika' est réservé à l'administration.");
-      return;
-    }
-
-    const seatedRoom = this.findOpenCashSeatRoom(uid);
-    if (seatedRoom) {
-      this.sendCashError(client, `Tu as déjà une table Kora Cash en cours (${seatedRoom.id}). Retournes-y ou quitte-la d'abord.`, seatedRoom.id);
-      return;
-    }
-    if (!msg.confirmLeaveCurrent) {
-      const activeGame = this.getActiveGameForPlayer(uid);
-      if (activeGame) {
-        this.sendCashError(client, `Tu as une partie en cours (salon ${activeGame.roomCode}). Retournes-y ou quitte-la explicitement.`, activeGame.roomCode);
-        return;
-      }
-    }
-
-    // Quelle table : un code précis, un salon public du niveau, ou une table à ouvrir.
-    let target: MultiplayerRoom | null = null;
-    let bet: number;
-    let capacity = 2;
-    let isPublic = request.isPublic !== false;
-    if (request.roomCode) {
-      target = this.rooms.get(String(request.roomCode).toUpperCase()) ?? null;
-      if (!target || !target.cash || target.cash.closed || target.status !== 'LOBBY') {
-        this.sendCashError(client, 'Cette table Kora Cash n’existe pas ou a déjà commencé.');
-        return;
-      }
-      if (target.bannedPlayerIds?.includes(uid)) {
-        this.sendCashError(client, 'Tu as été expulsé de cette table.');
-        return;
-      }
-      if ((target.players || []).length >= target.maxPlayers) {
-        this.sendCashError(client, 'Cette table est déjà complète.');
-        return;
-      }
-      bet = target.baseBet;
-    } else {
-      if (!settings.betLevels.includes(request.betLevel as number)) {
-        this.sendCashError(client, 'Ce niveau de mise n’est pas proposé.');
-        return;
-      }
-      if (!isValidCapacity(request.capacity)) {
-        this.sendCashError(client, 'Une table se joue à 2, 3 ou 4 joueurs.');
-        return;
-      }
-      bet = request.betLevel as number;
-      capacity = request.capacity;
-      if (isPublic) {
-        target = this.findPublicCashTable(bet, capacity);
-      }
-      if (!target && this.engineConfig.allowNewRooms === false) {
-        this.sendCashError(client, "L'ouverture de nouvelles tables est temporairement suspendue par le Katika.");
-        return;
-      }
-    }
-
-    const range = target
-      ? { min: target.cash!.minBuyIn, max: target.baseBet * target.cash!.maxBuyInMultiple }
-      : buyInRangeFor(bet, settings);
-    const buyInError = validateBuyIn(request.buyIn, range);
-    if (buyInError) {
-      this.sendCashError(client, buyInError);
-      return;
-    }
-    const buyIn = request.buyIn;
-    const tableId = target ? target.cash!.tableId : randomBytes(8).toString('hex');
-    const targetCode = target ? target.id : this.generateFreeRoomCode();
-
-    await runtime.book.buyIn({ tableId, uid, amount: buyIn, betLevel: bet, roomCode: targetCode });
-
-    // L'argent est en table. Si la connexion ou la place ont disparu pendant l'écriture, il repart aussitôt.
-    const refund = async (message: string) => {
-      await runtime.book.cashOut({ tableId, uid, target: buyIn });
-      if (client.socket.readyState === WebSocket.OPEN) this.sendCashError(client, message);
-    };
-    if (client.socket.readyState !== WebSocket.OPEN) {
-      await refund('Connexion perdue : ton entrée t’a été rendue.');
-      return;
-    }
-
-    let room: MultiplayerRoom;
-    if (target) {
-      const current = this.rooms.get(targetCode);
-      if (!current || current.cash?.tableId !== tableId || current.status !== 'LOBBY' || (current.players || []).length >= current.maxPlayers) {
-        await refund('La table vient de se remplir : ton entrée t’a été rendue. Réessaie.');
-        return;
-      }
-      this.removePlayerFromOtherRooms(uid, targetCode);
-      room = current;
-      room.players.push(this.buildCashPlayer(client, msg, playerName, buyIn, false));
-    } else {
-      this.removePlayerFromOtherRooms(uid);
-      const code = this.rooms.has(targetCode) ? this.generateFreeRoomCode() : targetCode;
-      room = this.buildCashRoom(client, msg, playerName, { code, tableId, bet, capacity, isPublic, buyIn, settings });
-      this.rooms.set(code, room);
-    }
-    room.cash!.seats[uid] = { settled: buyIn, buyInTotal: buyIn, open: true };
-
-    this.setRoomPlayerToken(room.id, uid, client.reconnectToken);
-    client.roomCode = room.id;
-    room.updatedAt = Date.now();
-
-    this.sendMessage(client.socket, {
-      type: 'ROOM_JOINED',
-      room: maskOpponentCards(room, uid),
-      reconnectToken: client.reconnectToken,
-      protocolVersion: this.CURRENT_PROTOCOL_VERSION,
-      serverVersion: this.SERVER_VERSION,
-      isProtocolCompatible: true,
-      updateRecommended: false,
-    });
-    this.broadcastRoomState(room.id);
-    this.evaluateAutoStart(room.id);
-  }
-
-  private static findPublicCashTable(bet: number, capacity: number): MultiplayerRoom | null {
-    for (const room of this.rooms.values()) {
-      if (
-        room.cash &&
-        !room.cash.closed &&
-        room.isPublic !== false &&
-        room.status === 'LOBBY' &&
-        room.baseBet === bet &&
-        room.maxPlayers === capacity &&
-        (room.players || []).length < room.maxPlayers
-      ) {
-        return room;
-      }
-    }
-    return null;
-  }
-
-  private static generateFreeRoomCode(): string {
-    let code = '';
-    do {
-      code = Math.random().toString(36).substring(2, 6).toUpperCase();
-    } while (code.length < 4 || this.rooms.has(code));
-    return code;
-  }
-
-  private static buildCashPlayer(client: ConnectedClient, msg: ClientMessage, name: string, buyIn: number, isHost: boolean): RoomPlayer {
-    return {
-      id: client.playerId,
-      name,
-      isHost,
-      isHuman: true,
-      avatarSeed: msg.avatarSeed || 'avatar_cash',
-      score: buyIn,
-      capital: buyIn,
-      isEliminated: false,
-      isSpectator: false,
-      isPendingIntegration: false,
-      hand: [],
-      tricksWonInRound: 0,
-      isReady: true,
-      connected: true,
-      lastSeen: Date.now(),
-    };
-  }
-
-  private static buildCashRoom(
-    client: ConnectedClient,
-    msg: ClientMessage,
-    playerName: string,
-    p: { code: string; tableId: string; bet: number; capacity: number; isPublic: boolean; buyIn: number; settings: CashTableSettings }
-  ): MultiplayerRoom {
-    const range = buyInRangeFor(p.bet, p.settings);
-    const now = Date.now();
-    return {
-      id: p.code,
-      hostId: client.playerId,
-      originalHostId: client.playerId,
-      hostName: playerName,
-      isPublic: p.isPublic,
-      requireGoogleAuth: true,
-      status: 'LOBBY',
-      fillWithBots: false,
-      maxPlayers: p.capacity,
-      baseBet: p.bet,
-      initialBaseBet: p.bet,
-      initialCapital: range.min,
-      enableDoubleKora: true,
-      enableUnder21: true,
-      turnTimerSeconds: clampParamValue(PARAM_BY_KEY.turnTimerSeconds, this.engineConfig.turnTimerSeconds) as number,
-      afkAction: 'auto_play',
-      disconnectGraceSeconds: Number(this.engineConfig.playerGraceSeconds),
-      players: [this.buildCashPlayer(client, msg, playerName, p.buyIn, true)],
-      gameState: null,
-      mancheNumber: 1,
-      protocolVersion: this.CURRENT_PROTOCOL_VERSION,
-      serverVersion: this.SERVER_VERSION,
-      createdAt: now,
-      updatedAt: now,
-      lastSeenAt: now,
-      cash: {
-        tableId: p.tableId,
-        environment: 'DEMO',
-        rakePercent: p.settings.rakePercent,
-        minBuyIn: range.min,
-        maxBuyInMultiple: p.settings.maxBuyInMultiple,
-        betLevel: p.bet,
-        seats: {},
-      },
-    };
+  private static handleCashTableOpen(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleCashTableOpenImpl(this.getCashTableContext(), client, msg);
   }
 
   /** Rend son capital à un joueur et ferme son siège. L'écriture part en file : un résultat déjà en attente passe avant. */
   private static closeCashSeat(room: MultiplayerRoom, uid: string, target: number, options?: { keepCapitalShown?: boolean; closedBy?: string }): void {
-    const seat = room.cash?.seats[uid];
-    if (!room.cash || !seat?.open) return;
-    seat.open = false;
-    seat.settled = target;
-    void this.getCashRuntime()
-      .book.cashOut({ tableId: room.cash.tableId, uid, target: () => target + (seat.lateRebuy ?? 0), closedBy: options?.closedBy })
-      .catch((err) => console.error('[KoraCash] Sortie de table impossible.', err instanceof Error ? err.message : String(err)));
-    if (options?.keepCapitalShown) return;
-    const rp = (room.players || []).find((p) => p.id === uid);
-    const gp = room.gameState?.players?.find((p) => p.id === uid);
-    [rp, gp].forEach((p) => {
-      if (!p) return;
-      p.capital = 0;
-      p.score = 0;
-      p.isEliminated = true;
-    });
+    closeCashSeatImpl(this.getCashTableContext(), room, uid, target, options);
   }
 
   /** Inscrit au registre le capital de chacun après une partie. Rejouer le même résultat n'écrit rien de plus. */
   private static settleCashPartie(result: PartieResult, room: MultiplayerRoom): void {
-    if (!room.cash) return;
-    const { tableId, seats } = room.cash;
-    const book = this.getCashRuntime().book;
-    const tag = `m${result.mancheNumber}p${result.partieCount}`;
-    Object.entries(seats).forEach(([uid, seat]) => {
-      if (!seat.open) return;
-      const gp = room.gameState?.players?.find((p) => p.id === uid);
-      const rp = (room.players || []).find((p) => p.id === uid);
-      const capital = gp?.capital ?? rp?.capital;
-      if (typeof capital !== 'number') return;
-      seat.settled = capital;
-      void book.settle({ tableId, uid, target: capital, tag });
-    });
-    room.cash.lastRake = result.rake ?? 0;
-    void book.recordPartie({ tableId, resultId: `${tableId}_${tag}`, rake: result.rake ?? 0, bet: result.baseBet });
-    // Signalement de collusion seulement : ni le jeu ni l'argent n'attendent ce calcul.
-    const forfeitedIds = (room.gameState?.players || []).filter((p) => p.isForfeit).map((p) => p.id);
-    void this.getCashRuntime().recordPartieOutcomes(pairOutcomesFromResult(result, forfeitedIds));
+    settleCashPartieImpl(this.getCashTableContext(), result, room);
   }
 
   /** Juste avant la partie suivante : qui ne peut plus miser récupère ce qu'il lui reste et quitte la table. */
   private static releaseBrokeCashSeats(room: MultiplayerRoom): void {
-    if (!room.cash) return;
-    Object.entries(room.cash.seats).forEach(([uid, seat]) => {
-      if (!seat.open) return;
-      const rp = (room.players || []).find((p) => p.id === uid);
-      if (!rp || (!rp.isEliminated && rp.capital >= room.baseBet)) return;
-      const amount = rp.capital;
-      this.closeCashSeat(room, uid, amount);
-      rp.leftRoom = true;
-      this.pushTableEmote(room, `${rp.name} quitte la table avec ${amount} FCFA.`, '💰');
-    });
+    releaseBrokeCashSeatsImpl(this.getCashTableContext(), room);
   }
 
   private static pushTableEmote(room: MultiplayerRoom, text: string, emoji: string): void {
-    const emote: EmoteMessage = {
-      id: 'em_' + Math.random().toString(36).substring(2, 9),
-      playerId: 'system',
-      playerName: 'Table',
-      text,
-      emoji,
-      timestamp: Date.now(),
-      isBot: true,
-    };
-    room.activeEmotes = [...(room.activeEmotes || []), emote].slice(-5);
+    pushTableEmoteImpl(room, text, emoji);
   }
 
   /**
@@ -1972,149 +1631,16 @@ export class RoomManager {
    * chemin qui l'a retiré ; une table arrivée en fin de manche se termine et rend tout le capital.
    */
   private static reconcileCashTable(room: MultiplayerRoom): void {
-    if (!room.cash) return;
-    Object.entries(room.cash.seats).forEach(([uid, seat]) => {
-      if (seat.open && !(room.players || []).some((p) => p.id === uid)) {
-        this.closeCashSeat(room, uid, seat.settled);
-      }
-    });
-    if (room.status !== 'MANCHE_OVER' || room.cash.closed) return;
-    room.cash.closed = true;
-    room.roundEndAutoAdvanceAt = null;
-    // Un pot encore en jeu : la partie n'a pas de résultat, chacun repart avec ce que le registre connaît déjà.
-    const partieVoided = (room.gameState?.pot ?? 0) > 0;
-    Object.entries(room.cash.seats).forEach(([uid, seat]) => {
-      if (!seat.open) return;
-      const gp = room.gameState?.players?.find((p) => p.id === uid);
-      const rp = (room.players || []).find((p) => p.id === uid);
-      const target = partieVoided ? seat.settled : (gp?.capital ?? rp?.capital ?? seat.settled);
-      this.closeCashSeat(room, uid, target, { keepCapitalShown: true });
-    });
-    this.pushTableEmote(room, 'Table terminée : le capital de chacun est revenu dans Kora Cash.', '💰');
+    reconcileCashTableImpl(this.getCashTableContext(), room);
   }
 
   /** Sortie volontaire pendant une partie (forfait avec la pénalité habituelle) ou entre deux parties (tout le capital). */
   private static leaveCashTable(room: MultiplayerRoom, roomCode: string, uid: string, state: ActiveRoomState): void {
-    const onChange = (updatedRoom: MultiplayerRoom) => {
-      this.broadcastRoomState(updatedRoom.id);
-      this.evaluateAutoStart(updatedRoom.id);
-    };
-    if (!room.cash?.seats[uid]?.open) {
-      this.broadcastRoomState(roomCode);
-      return;
-    }
-    if (room.status === 'PLAYING') {
-      const before = (room.players || []).find((p) => p.id === uid);
-      if (before && !before.isForfeit && !before.isEliminated) {
-        ServerGameEngine.forfeitPlayer(room, uid, onChange, state, true, { notify: false, freezeSeat: true });
-      }
-    }
-    const rp = (room.players || []).find((p) => p.id === uid);
-    const gp = room.gameState?.players?.find((p) => p.id === uid);
-    const seat = room.cash.seats[uid];
-    if (seat?.open) {
-      const amount = gp?.capital ?? rp?.capital ?? seat.settled;
-      this.closeCashSeat(room, uid, amount);
-      if (rp) {
-        this.pushTableEmote(room, `${rp.name} quitte la table avec ${amount} FCFA.`, '💰');
-      }
-    }
-    if (rp) {
-      rp.leftRoom = true;
-      rp.connected = false;
-      rp.hand = [];
-    }
-    if (gp) {
-      gp.leftRoom = true;
-      gp.connected = false;
-    }
-    if (room.hostId === uid) {
-      const nextHost = (room.players || []).find((p) => p.isHuman && p.connected && !p.isEliminated && !p.isForfeit && p.id !== uid);
-      if (nextHost) {
-        room.hostId = nextHost.id;
-        room.hostName = nextHost.name;
-        nextHost.isHost = true;
-      }
-    }
-    room.updatedAt = Date.now();
-
-    // Entre deux parties, s'il ne reste qu'un joueur, inutile de faire attendre la fin du compte à rebours.
-    const stillSeated = Object.entries(room.cash.seats).filter(([id, s]) => {
-      const p = (room.players || []).find((x) => x.id === id);
-      return s.open && p && !p.isEliminated && p.capital >= room.baseBet;
-    });
-    if (room.status === 'PARTIE_OVER' && stillSeated.length <= 1) {
-      ServerGameEngine.advanceToNextPartie(room, onChange, state);
-      return;
-    }
-    this.broadcastRoomState(roomCode);
+    leaveCashTableImpl(this.getCashTableContext(), room, roomCode, uid, state);
   }
 
-  private static async handleCashTableRebuy(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const uid = client.playerId;
-    const room = client.roomCode ? this.rooms.get(client.roomCode) : undefined;
-    if (!room?.cash || !this.isVerifiedGooglePlayer(client)) return;
-    if (this.pendingCashEntries.has(uid)) {
-      this.sendCashError(client, 'Ta demande précédente est encore en cours.');
-      return;
-    }
-    this.pendingCashEntries.add(uid);
-    try {
-      const runtime = this.getCashRuntime();
-      const { open } = await runtime.getAccess();
-      if (!open) {
-        this.sendCashError(client, 'Les tables Kora Cash sont fermées : la recave n’est plus possible.');
-        return;
-      }
-      const entryRefusal = await runtime.checkEntry(uid);
-      if (entryRefusal) {
-        this.sendCashError(client, entryRefusal);
-        return;
-      }
-      const seat = room.cash.seats[uid];
-      const rp = (room.players || []).find((p) => p.id === uid);
-      if (!seat?.open || !rp || room.status !== 'PARTIE_OVER' || room.cash.closed) {
-        this.sendCashError(client, 'La recave se fait entre deux parties.');
-        return;
-      }
-      const amount = msg.cashAmount as number;
-      const error = validateRebuy({ amount, capital: rp.capital, bet: room.baseBet, maxBuyInMultiple: room.cash.maxBuyInMultiple });
-      if (error) {
-        this.sendCashError(client, error);
-        return;
-      }
-      await runtime.book.buyIn({
-        tableId: room.cash.tableId,
-        uid,
-        amount,
-        betLevel: room.cash.betLevel,
-        roomCode: room.id,
-        onApplied: () => {
-          seat.buyInTotal += amount;
-          if (!seat.open) {
-            seat.lateRebuy = (seat.lateRebuy ?? 0) + amount;
-            return;
-          }
-          seat.settled += amount;
-          const player = (room.players || []).find((p) => p.id === uid);
-          const gp = room.gameState?.players?.find((p) => p.id === uid);
-          [player, gp].forEach((p) => {
-            if (!p) return;
-            p.capital += amount;
-            p.score = p.capital;
-            if (p.capital >= room.baseBet) p.isEliminated = false;
-          });
-          if (player) this.pushTableEmote(room, `${player.name} recave de ${amount} FCFA.`, '💰');
-        },
-      });
-      room.updatedAt = Date.now();
-      if (this.rooms.has(room.id)) this.broadcastRoomState(room.id);
-    } catch (err) {
-      console.error('[KoraCash] Recave impossible.', err instanceof Error ? err.message : String(err));
-      this.sendCashError(client, err instanceof CashLedgerError ? err.message : 'Recave impossible pour le moment.');
-    } finally {
-      this.pendingCashEntries.delete(uid);
-    }
+  private static handleCashTableRebuy(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleCashTableRebuyImpl(this.getCashTableContext(), client, msg);
   }
 
   private static handleCreateRoom(client: ConnectedClient, msg: ClientMessage): void {
