@@ -6,11 +6,8 @@ import { Card, GameState, Player, SavedManche, AIDifficulty, GamePhase, GameInvi
 import { DEFAULT_BASE_BET, DEFAULT_INITIAL_CAPITAL } from './utils/deck';
 import { sounds, triggerHaptic } from './utils/sound';
 import { getPwaShareBase } from './utils/pwaLinks';
-import { JoinArrivalCard } from './components/multiplayer/JoinArrivalCard';
-import { inviteFailureMotif, reportInviteStep } from './utils/inviteSignal';
-import { forgetCashInviteCode, readCashInviteCode, recallCashInviteCode, rememberCashInviteCode, stripCashInviteParam } from './utils/cashInvite';
+import { forgetCashInviteCode } from './utils/cashInvite';
 import { GAME_HOME_PATH, isConsoleLocation, isKnownGamePath, routePathFor, screenFromPath } from './utils/appRoutes';
-import { consumeBackLayer } from './utils/backLayers';
 
 // Custom Hooks
 import { usePwaInstall } from './hooks/usePwaInstall';
@@ -18,6 +15,8 @@ import { useSoloGameEngine, buildPlayerList } from './hooks/useSoloGameEngine';
 import { useGamePersistence, sanitizeLoadedGameState } from './hooks/useGamePersistence';
 import { useMultiplayerGame } from './hooks/useMultiplayerGame';
 import { useAutoUpdate } from './hooks/useAutoUpdate';
+import { useAppNavigationGuards } from './hooks/useAppNavigationGuards';
+import { useAppDeepLinks } from './hooks/useAppDeepLinks';
 
 // UI Components
 import { Scoreboard } from './components/Scoreboard';
@@ -30,45 +29,33 @@ import { GameRulesScreen, RulesTabType } from './components/rules/GameRulesScree
 import { EndRoundModal } from './components/EndRoundModal';
 import { CashTableEndPanel } from './components/CashTableEndPanel';
 import { GameSetupModal } from './components/GameSetupModal';
-import { InstallPwaModal } from './components/InstallPwaModal';
 import { HomeScreen } from './components/HomeScreen';
 import { MultiplayerScreen } from './components/multiplayer/MultiplayerScreen';
-import { SocialScreen } from './components/social/SocialScreen';
+import { AppModals } from './components/AppModals';
 import { useKoraCashEnabled, useSocialFlags } from './hooks/useSocialAvailability';
-import { buildHomeCard, countAppointmentsToAnswer, countInvitations, countSearchCalls, isCashSideAvailable, storeSocialMode, totalInvitations } from './utils/socialCenter';
+import { buildHomeCard, countAppointmentsToAnswer, countInvitations, countSearchCalls, isCashSideAvailable } from './utils/socialCenter';
 import { useSearchCalls } from './hooks/useSearchCalls';
 import { useAppointments } from './hooks/useAppointments';
-import { DirectInviteToast } from './components/multiplayer/DirectInviteToast';
-import { JoinProgressIndicator } from './components/multiplayer/JoinProgressIndicator';
 import { SavedSessionsModal } from './components/SavedSessionsModal';
 import { QuitConfirmationModal } from './components/QuitConfirmationModal';
 import { PlayZoneFelt } from './components/PlayZoneFelt';
-import { KoraHunterAlertBanner } from './components/KoraHunterAlertBanner';
 import { KoraVictoryOverlay } from './components/KoraVictoryOverlay';
 import { SoloPauseOverlay } from './components/SoloPauseOverlay';
 import { GameHeader } from './components/GameHeader';
 import { IntegrationProposalWidget } from './components/IntegrationProposalWidget';
 import { CapacityExtensionProposalWidget } from './components/CapacityExtensionProposalWidget';
 import { EarlyCloseProposalWidget } from './components/EarlyCloseProposalWidget';
-import { UpdateNotificationBanner } from './components/UpdateNotificationBanner';
 import { PlayerProfileProvider, usePlayerProfile } from './context/PlayerProfileContext';
 import { InvitationsProvider, useInvitations } from './context/InvitationsContext';
 import { useNotificationHistoryBridge } from './hooks/useNotificationHistoryBridge';
 import { useRankAnnouncements } from './hooks/useRankAnnouncements';
 import { notificationNavigation } from './services/notificationNavigation';
 import { notificationScreen, useNotificationScreenOpen } from './hooks/useNotificationHistory';
-import { NotificationHistoryScreen } from './components/notifications/NotificationHistoryScreen';
-import { PlayerProfileScreen, ProfileTabType } from './components/profile/PlayerProfileScreen';
-import { KoraCashScreen } from './components/KoraCashScreen';
-import { formatFcfa } from './services/koraCashFormat';
+import type { ProfileTabType } from './components/profile/PlayerProfileScreen';
 import type { KoraCashTab } from './services/koraCashFormat';
-import { BottomNavBar } from './components/common/BottomNavBar';
-import { activeBottomNavItem, isBottomNavVisible } from './utils/bottomNav';
-import { GlobalLeaderboardModal } from './components/leaderboard/GlobalLeaderboardModal';
-import { ErrorBoundary } from './components/common/ErrorBoundary';
-import { TopNotificationStack } from './components/common/TopNotificationStack';
-import { NotificationViewport, useNotify } from './components/common/NotificationCenter';
-import { PushOptInBanner, usePushOptIn } from './components/PushOptInBanner';
+import { formatFcfa } from './services/koraCashFormat';
+import { useNotify } from './components/common/NotificationCenter';
+import { usePushOptIn } from './components/PushOptInBanner';
 import { telemetryService } from './services/telemetryService';
 import { wsService } from './services/websocketService';
 import { FriendService } from './services/friendService';
@@ -96,7 +83,6 @@ import {
   LogOut,
   Clock,
   Coins,
-  RefreshCw,
   Crown,
   Flag,
   ShieldAlert,
@@ -569,275 +555,42 @@ function GameApp() {
     if (screen === 'notifications') notificationScreen.open();
   }, [setIsLeaderboardOpen, setIsProfileModalOpen, setShowMultiplayerHub]);
 
-  // Lien d'invitation Kora Cash (?cash=CODE) : ouvre Kora Cash sur cette table, y compris après la connexion Google.
-  // Le paramètre ?join= des tables gratuites n'est pas concerné.
-  useEffect(() => {
-    const fromUrl = readCashInviteCode(window.location.search);
-    const code = fromUrl || recallCashInviteCode();
-    if (!code) return;
-    rememberCashInviteCode(code);
-    setCashInviteCode(code);
-    setIsKoraCashOpen(true);
-    if (fromUrl) {
-      try {
-        const { pathname, hash } = window.location;
-        window.history.replaceState(window.history.state, '', pathname + stripCashInviteParam(window.location.search) + hash);
-      } catch {
-        // Adresse non modifiable : le code reste lisible, sans conséquence.
-      }
-    }
-  }, []);
-
-  const rearmBackGuard = () => {
-    window.history.pushState({ njamboBack: 'active' }, '', routePathRef.current);
-  };
-
-  // Sur l'accueil, le premier appui reste sur la sentinelle : un second appui quitte vraiment le jeu.
-  const exitWindowTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const closeExitWindow = () => {
-    if (exitWindowTimerRef.current === null) return;
-    clearTimeout(exitWindowTimerRef.current);
-    exitWindowTimerRef.current = null;
-    rearmBackGuard();
-  };
-
-  // Jalon 2: Accidental Navigation Guard (Popstate / Mobile Android Back Button / Swiping)
-  useEffect(() => {
-    // Un écran s'ouvre pendant la fenêtre de sortie : le prochain Retour doit le fermer, pas quitter le jeu.
-    closeExitWindow();
-
-    const handlePopState = () => {
-      // 1. If any overlay modal is open, dismiss it first in priority order
-      if (showQuitModal) {
-        setShowQuitModal(false);
-        rearmBackGuard();
-        return;
-      }
-      if (showHomeModeSheet) {
-        setShowHomeModeSheet(false);
-        rearmBackGuard();
-        return;
-      }
-      if (showRulesModal) {
-        setShowRulesModal(false);
-        rearmBackGuard();
-        return;
-      }
-      // Fenêtre ouverte à l'intérieur d'un écran : elle se ferme avant l'écran lui-même
-      if (consumeBackLayer()) {
-        rearmBackGuard();
-        return;
-      }
-      if (showSavedSessionsModal) {
-        setShowSavedSessionsModal(false);
-        rearmBackGuard();
-        return;
-      }
-      if (showSetupModal) {
-        setShowSetupModal(false);
-        rearmBackGuard();
-        return;
-      }
-      if (showTestModeModal) {
-        setShowTestModeModal(false);
-        rearmBackGuard();
-        return;
-      }
-      if (isNotificationScreenOpen) {
-        notificationScreen.close();
-        rearmBackGuard();
-        return;
-      }
-      if (isLeaderboardOpen) {
-        setIsLeaderboardOpen(false);
-        rearmBackGuard();
-        return;
-      }
-      if (isProfileModalOpen) {
-        setIsProfileModalOpen(false);
-        rearmBackGuard();
-        return;
-      }
-      if (isKoraCashOpen) {
-        setIsKoraCashOpen(false);
-        rearmBackGuard();
-        return;
-      }
-      if (isSocialOpen) {
-        setIsSocialOpen(false);
-        rearmBackGuard();
-        return;
-      }
-      if (showInstallModal) {
-        setShowInstallModal(false);
-        rearmBackGuard();
-        return;
-      }
-      if (showMultiplayerLobby) {
-        handleLeaveMultiplayer();
-        rearmBackGuard();
-        return;
-      }
-      if (showMultiplayerHub) {
-        setShowMultiplayerHub(false);
-        rearmBackGuard();
-        return;
-      }
-
-      // 2. If inside GAME screen, prevent abrupt exit and open confirmation modal
-      if (currentScreen === 'GAME') {
-        rearmBackGuard();
-        setShowQuitModal(true);
-        triggerToast('Partie en cours : confirme pour quitter.');
-        triggerHaptic('light');
-        return;
-      }
-
-      // 3. If on HOME screen, require double-press within 2 seconds to quit
-      if (currentScreen === 'HOME') {
-        triggerToast('Appuie à nouveau pour quitter');
-        triggerHaptic('light');
-        // delay-ok: fenêtre du double appui pour quitter le jeu, pas un délai de jeu
-        exitWindowTimerRef.current = setTimeout(closeExitWindow, 2000);
-      }
-    };
-
-    window.addEventListener('popstate', handlePopState);
-    return () => {
-      window.removeEventListener('popstate', handlePopState);
-    };
-  }, [
+  useAppNavigationGuards({
     currentScreen,
+    routePathRef,
+    isOnlineActive,
+    multiplayerStatus: multiplayerRoom?.status,
+    soloGamePhase: gameState.phase,
     showQuitModal,
+    setShowQuitModal,
     showHomeModeSheet,
+    setShowHomeModeSheet,
     showRulesModal,
+    setShowRulesModal,
     showSavedSessionsModal,
+    setShowSavedSessionsModal,
     showSetupModal,
+    setShowSetupModal,
     showTestModeModal,
+    setShowTestModeModal,
     showInstallModal,
+    setShowInstallModal,
     isNotificationScreenOpen,
     isProfileModalOpen,
-    isLeaderboardOpen,
-    isKoraCashOpen,
-    isSocialOpen,
-    showMultiplayerHub,
-    showMultiplayerLobby,
     setIsProfileModalOpen,
+    isLeaderboardOpen,
     setIsLeaderboardOpen,
-    setShowInstallModal,
+    isKoraCashOpen,
+    setIsKoraCashOpen,
+    isSocialOpen,
+    setIsSocialOpen,
+    showMultiplayerHub,
     setShowMultiplayerHub,
+    showMultiplayerLobby,
     setShowMultiplayerLobby,
     handleLeaveMultiplayer,
     triggerToast,
-  ]);
-
-  // Jalon 2: Accidental Tab Close / Reload Guard (beforeunload)
-  useEffect(() => {
-    const isGameActive =
-      currentScreen === 'GAME' &&
-      ((isOnlineActive && multiplayerRoom?.status === 'PLAYING') ||
-        (!isOnlineActive && gameState.phase === 'PLAYING'));
-
-    if (!isGameActive) return;
-
-    const handleBeforeUnload = (e: BeforeUnloadEvent) => {
-      e.preventDefault();
-      e.returnValue = 'Une manche est en cours. Si tu quittes, tu risques un forfait.';
-      return e.returnValue;
-    };
-
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => {
-      window.removeEventListener('beforeunload', handleBeforeUnload);
-    };
-  }, [currentScreen, isOnlineActive, multiplayerRoom?.status, gameState.phase]);
-
-  // Jalon 2: Keyboard Escape Key Guard
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        if (showQuitModal) {
-          setShowQuitModal(false);
-          return;
-        }
-        if (showHomeModeSheet) {
-          setShowHomeModeSheet(false);
-          return;
-        }
-        if (showRulesModal) {
-          setShowRulesModal(false);
-          return;
-        }
-        if (consumeBackLayer()) {
-          return;
-        }
-        if (showSavedSessionsModal) {
-          setShowSavedSessionsModal(false);
-          return;
-        }
-        if (showSetupModal) {
-          setShowSetupModal(false);
-          return;
-        }
-        if (showTestModeModal) {
-          setShowTestModeModal(false);
-          return;
-        }
-        if (isNotificationScreenOpen) {
-          notificationScreen.close();
-          return;
-        }
-        if (isLeaderboardOpen) {
-          setIsLeaderboardOpen(false);
-          return;
-        }
-        if (isProfileModalOpen) {
-          setIsProfileModalOpen(false);
-          return;
-        }
-        if (isKoraCashOpen) {
-          setIsKoraCashOpen(false);
-          return;
-        }
-        if (isSocialOpen) {
-          setIsSocialOpen(false);
-          return;
-        }
-        if (showMultiplayerHub || showMultiplayerLobby) {
-          setShowMultiplayerHub(false);
-          setShowMultiplayerLobby(false);
-          return;
-        }
-        if (currentScreen === 'GAME') {
-          setShowQuitModal(true);
-        }
-      }
-    };
-
-    window.addEventListener('keydown', handleKeyDown);
-    return () => {
-      window.removeEventListener('keydown', handleKeyDown);
-    };
-  }, [
-    currentScreen,
-    showQuitModal,
-    showHomeModeSheet,
-    showRulesModal,
-    showSavedSessionsModal,
-    showSetupModal,
-    showTestModeModal,
-    isNotificationScreenOpen,
-    isLeaderboardOpen,
-    isProfileModalOpen,
-    isKoraCashOpen,
-    isSocialOpen,
-    showMultiplayerHub,
-    showMultiplayerLobby,
-    setIsLeaderboardOpen,
-    setIsProfileModalOpen,
-    setShowMultiplayerHub,
-    setShowMultiplayerLobby,
-  ]);
+  });
 
   // Floating Direct Invitations State (Centralised via InvitationsContext)
   const {
@@ -967,239 +720,28 @@ function GameApp() {
     pushNotificationService.setBadgeCount(incomingInvitations.length);
   }, [incomingInvitations.length]);
 
-  // ------------------------------------------------------------------
-  // Liens profonds (?join=CODE) et clics sur notifications push
-  // ------------------------------------------------------------------
-  const currentRoomIdRef = useRef<string | null>(null);
-  useEffect(() => {
-    currentRoomIdRef.current = multiplayerRoom?.id ? multiplayerRoom.id.toUpperCase() : null;
-  }, [multiplayerRoom?.id]);
-
-  // 1) Lien /game/?join=CODE (app fermée puis ouverte depuis une notification, ou lien partagé).
-  //    Traité UNE seule fois ; en cas d'échec ou d'annulation le hub s'ouvre avec le code prérempli.
-  const deepLinkHandledRef = useRef<boolean>(false);
-  const [deepLinkWaitState, setDeepLinkWaitState] = useState<{
-    active: boolean;
-    roomCode: string;
-    elapsedSeconds: number;
-  } | null>(null);
-
-  useEffect(() => {
-    if (!deepLinkWaitState?.active) return;
-    const interval = setInterval(() => {
-      setDeepLinkWaitState((prev) => (prev ? { ...prev, elapsedSeconds: prev.elapsedSeconds + 1 } : null));
-    }, 1000);
-    return () => clearInterval(interval);
-  }, [deepLinkWaitState?.active]);
-
-  const handleCancelDeepLink = useCallback(() => {
-    wsService.cancelPendingJoin();
-    setDeepLinkWaitState(null);
-    triggerToast('Connexion à la table annulée.');
-    setShowMultiplayerHub(true);
-    setTimeout(() => {
-      try {
-        window.history.replaceState({}, document.title, window.location.pathname);
-      } catch {
-        // ignore
-      }
-    }, 400);
-  }, [triggerToast, setShowMultiplayerHub]);
-
-  // Lien partagé (sans notification) : une carte « Rejoindre la table de X » d'abord, un seul geste ensuite.
-  const [arrivalCode, setArrivalCode] = useState<string | null>(null);
-  const cleanDeepLinkUrl = useCallback(() => {
-    // delay-ok: nettoyage de l'adresse du navigateur après ouverture du hub (même geste que les autres liens profonds), aucun effet sur la table
-    setTimeout(() => {
-      try {
-        window.history.replaceState({}, document.title, window.location.pathname);
-      } catch {
-        // ignore
-      }
-    }, 400);
-  }, []);
-
-  useEffect(() => {
-    if (deepLinkHandledRef.current) return;
-    try {
-      const urlParams = new URLSearchParams(window.location.search);
-      const rawCode = urlParams.get('join') || urlParams.get('room');
-      if (!rawCode) return;
-      const cleanCode = rawCode.replace(/[^A-Za-z0-9]/g, '').trim().toUpperCase();
-      if (!cleanCode) return;
-      deepLinkHandledRef.current = true;
-
-      // Lien partagé par un joueur (WhatsApp, QR…) : pas de rejoindre automatique, la carte d'arrivée demande un seul geste.
-      // Une notification d'invitation (?inv=) vaut déjà un « oui » : elle suit le chemin direct ci-dessous.
-      if (!urlParams.get('inv') && wsService.getCurrentRoom()?.id !== cleanCode) {
-        setArrivalCode(cleanCode);
-        return;
-      }
-
-      // Ouverture depuis une notification d'invitation alors que l'app était fermée :
-      // on solde l'invitation (l'invitant reçoit « accepté ») comme le fait le bouton Rejoindre.
-      const inviteId = urlParams.get('inv');
-      const inviterId = urlParams.get('inviter') || undefined;
-      if (inviteId) {
-        wsService.respondDirectInvite(inviteId, true);
-      }
-
-      setDeepLinkWaitState({ active: true, roomCode: cleanCode, elapsedSeconds: 0 });
-
-      // Déjà assis à cette table (le lien vient d'un rafraîchissement ou d'un second clic) : rien à refaire.
-      const alreadyHere = wsService.getCurrentRoom()?.id === cleanCode;
-      if (alreadyHere) {
-        setDeepLinkWaitState(null);
-        setIsMultiplayerMode(true);
-        setShowMultiplayerHub(false);
-        setTimeout(() => {
-          try {
-            window.history.replaceState({}, document.title, window.location.pathname);
-          } catch {
-            // ignore
-          }
-        }, 400);
-        return;
-      }
-
-      reportInviteStep('click'); // mesure anonyme : tentative de jointure (ici automatique, sans carte d'arrivée)
-      handleJoinRoom(cleanCode, localPlayerName).then((res) => {
-        setDeepLinkWaitState((prev) => {
-          if (!prev || !prev.active) return null; // already cancelled
-          return null;
-        });
-        if (res.success) {
-          reportInviteStep('joined');
-          triggerToast(`Table #${cleanCode} rejointe.`);
-        } else {
-          reportInviteStep('failed', inviteFailureMotif(res.errorCode));
-          triggerToast(res.error || 'Connexion à la table impossible.');
-          setShowMultiplayerHub(true); // le code reste prérempli tant que l'URL n'est pas nettoyée
-        }
-        // Nettoyage de l'URL une fois le résultat connu (évite tout rejeu au rechargement).
-        setTimeout(() => {
-          try {
-            window.history.replaceState({}, document.title, window.location.pathname);
-          } catch {
-            // ignore
-          }
-        }, 400);
-      });
-    } catch {
-      // ignore
-    }
-  }, [handleJoinRoom, localPlayerName, triggerToast, setShowMultiplayerHub]);
-
-  const handleArrivalJoin = useCallback(
-    (name: string) => {
-      const code = arrivalCode;
-      if (!code) return;
-      setArrivalCode(null);
-      reportInviteStep('click'); // mesure anonyme : l'invité a touché « Rejoindre la table »
-      setDeepLinkWaitState({ active: true, roomCode: code, elapsedSeconds: 0 });
-      handleJoinRoom(code, name).then((res) => {
-        setDeepLinkWaitState(null);
-        if (res.success) {
-          reportInviteStep('joined');
-          triggerToast(`Table #${code} rejointe.`);
-        } else {
-          reportInviteStep('failed', inviteFailureMotif(res.errorCode));
-          triggerToast(res.error || 'Connexion à la table impossible.');
-          setShowMultiplayerHub(true); // le code reste prérempli tant que l'URL n'est pas nettoyée
-        }
-        cleanDeepLinkUrl();
-      });
-    },
-    [arrivalCode, handleJoinRoom, triggerToast, setShowMultiplayerHub, cleanDeepLinkUrl]
-  );
-
-  const handleArrivalLater = useCallback(() => {
-    reportInviteStep('later'); // mesure anonyme : « Pas maintenant »
-    setArrivalCode(null);
-    setShowMultiplayerHub(true); // le code reste prérempli tant que l'URL n'est pas nettoyée
-    cleanDeepLinkUrl();
-  }, [setShowMultiplayerHub, cleanDeepLinkUrl]);
-
-  // Ouverture depuis une notification d'appel alors que l'app était fermée (?social=calls&mode=free|cash) :
-  // Social s'ouvre sur les invitations, dans le bon mode. Le lien est nettoyé aussitôt.
-  const socialLinkHandledRef = useRef<boolean>(false);
-  useEffect(() => {
-    if (socialLinkHandledRef.current || !socialFlags.centerEnabled) return;
-    try {
-      const params = new URLSearchParams(window.location.search);
-      if (params.get('social') !== 'calls') return;
-      socialLinkHandledRef.current = true;
-      storeSocialMode(params.get('mode') === 'cash' ? 'CASH' : 'FREE');
-      setSocialTarget(null);
-      setIsSocialOpen(true);
-      window.history.replaceState({}, document.title, window.location.pathname);
-    } catch {
-      // ignore
-    }
-  }, [socialFlags.centerEnabled]);
-
-  // 2) Messages du service worker : clic sur une notification, renouvellement d'abonnement.
-  useEffect(() => {
-    if (!('serviceWorker' in navigator)) return;
-
-    const handleSwMessage = (event: MessageEvent) => {
-      const msg = event.data;
-      if (!msg || typeof msg !== 'object') return;
-
-      if (msg.type === 'PUSH_SUBSCRIPTION_CHANGED') {
-        pushNotificationService.syncSubscription({ id: wsService.getLocalPlayerId(), name: localPlayerName });
-        return;
-      }
-      if (msg.type !== 'PUSH_NOTIFICATION_CLICKED') return;
-
-      const d = msg.data || {};
-      const roomCode: string | undefined = d.roomCode ? String(d.roomCode).toUpperCase() : undefined;
-
-      // Appel « je cherche une partie », réponse « partant » ou rendez-vous : on ouvre Social sur les invitations, dans le bon mode, sans rien faire de plus.
-      if (d.type === 'SEARCH_CALL' || d.type === 'APPOINTMENT') {
-        if (socialCenterEnabledRef.current) {
-          storeSocialMode(d.mode === 'CASH' ? 'CASH' : 'FREE');
-          setSocialTarget(null);
-          setShowMultiplayerHub(false);
-          setIsSocialOpen(true);
-        }
-        return;
-      }
-
-      // Forfait déjà prononcé : rien à rejoindre, on explique simplement.
-      if (d.type === 'FORFEIT_DECLARED') {
-        notify({ message: 'Tu as été déclaré forfait sur cette table.', tone: 'warning', durationMs: 6000 });
-        return;
-      }
-      if (!roomCode) return;
-
-      // Déjà assis à cette table : la fenêtre a juste été ramenée au premier plan, on ne rejoint pas deux fois.
-      if (currentRoomIdRef.current === roomCode) return;
-
-      // Invitation périmée : message clair plutôt qu'un échec de connexion.
-      if (d.type === 'INVITATION' && typeof d.expiresAt === 'number' && wsService.getServerTime() > d.expiresAt) {
-        notify({ message: 'Cette invitation a expiré.', tone: 'warning' });
-        return;
-      }
-
-      // Invitation : on répond « accepté » pour que l'invitant reçoive son retour et que l'invitation soit soldée.
-      if (d.type === 'INVITATION' && d.inviteId) {
-        dismissInvitation(d.inviteId);
-        wsService.respondDirectInvite(d.inviteId, true);
-      }
-
-      handleJoinRoom(roomCode, localPlayerName).then((res) => {
-        if (res.success) {
-          triggerToast(`Table #${roomCode} rejointe.`);
-        } else {
-          triggerToast(res.error || 'Connexion à la table impossible.');
-        }
-      });
-    };
-
-    navigator.serviceWorker.addEventListener('message', handleSwMessage);
-    return () => navigator.serviceWorker.removeEventListener('message', handleSwMessage);
-  }, [handleJoinRoom, localPlayerName, triggerToast, notify]);
+  const {
+    deepLinkWaitState,
+    arrivalCode,
+    handleCancelDeepLink,
+    handleArrivalJoin,
+    handleArrivalLater,
+  } = useAppDeepLinks({
+    multiplayerRoomId: multiplayerRoom?.id,
+    localPlayerName,
+    socialCenterEnabled: socialFlags.centerEnabled,
+    socialCenterEnabledRef,
+    handleJoinRoom,
+    setIsMultiplayerMode,
+    setShowMultiplayerHub,
+    setCashInviteCode,
+    setIsKoraCashOpen,
+    setIsSocialOpen,
+    setSocialTarget,
+    dismissInvitation,
+    triggerToast,
+    notify,
+  });
 
   // Demande de permission contextuelle : uniquement dans un salon en attente d'adversaires.
   const pushOptIn = usePushOptIn({
@@ -1208,18 +750,6 @@ function GameApp() {
     userName: localPlayerName,
     onResult: triggerToast,
   });
-
-  // 3) Retour dans l'app : on vide le tiroir de notifications (elles sont périmées) et le badge.
-  useEffect(() => {
-    const onVisible = () => {
-      if (document.visibilityState === 'visible') {
-        pushNotificationService.clearDeliveredNotifications();
-      }
-    };
-    onVisible();
-    document.addEventListener('visibilitychange', onVisible);
-    return () => document.removeEventListener('visibilitychange', onVisible);
-  }, []);
 
   // 4) Abonnement push resynchronisé au démarrage et à chaque changement d'identité (connexion Google),
   //    sans redemander la permission.
@@ -3340,312 +2870,78 @@ function GameApp() {
         />
       )}
 
-      {/* Install PWA Modal */}
-      <InstallPwaModal
-        isOpen={showInstallModal}
-        onClose={() => setShowInstallModal(false)}
-        deferredPrompt={deferredInstallPrompt}
+      <AppModals
+        currentScreen={currentScreen}
+        setCurrentScreen={setCurrentScreen}
+        isMultiplayerMode={isMultiplayerMode}
+        isOnlineActive={isOnlineActive}
+        isGamePlaying={isGamePlaying}
+        soloGamePhase={gameState.phase}
+        activePlayerCount={activeGameState.players?.length || 4}
+        showKoraHunterAlert={Boolean(activeGameState.showKoraHunterAlert)}
+        showInstallModal={showInstallModal}
+        setShowInstallModal={setShowInstallModal}
+        deferredInstallPrompt={deferredInstallPrompt}
+        isSocialOpen={isSocialOpen}
+        setIsSocialOpen={setIsSocialOpen}
+        socialTarget={socialTarget}
+        setSocialTarget={setSocialTarget}
+        showMultiplayerHub={showMultiplayerHub}
+        setShowMultiplayerHub={setShowMultiplayerHub}
+        showMultiplayerLobby={showMultiplayerLobby}
+        isProfileModalOpen={isProfileModalOpen}
+        setIsProfileModalOpen={setIsProfileModalOpen}
+        profileInitialTab={profileInitialTab}
+        isLeaderboardOpen={isLeaderboardOpen}
+        setIsLeaderboardOpen={setIsLeaderboardOpen}
+        isKoraCashOpen={isKoraCashOpen}
+        setIsKoraCashOpen={setIsKoraCashOpen}
+        koraCashInitialTab={koraCashInitialTab}
+        setKoraCashInitialTab={setKoraCashInitialTab}
+        cashInviteCode={cashInviteCode}
+        clearCashInvite={clearCashInvite}
+        isNotificationScreenOpen={isNotificationScreenOpen}
+        showRulesModal={showRulesModal}
+        showSetupModal={showSetupModal}
+        showSavedSessionsModal={showSavedSessionsModal}
+        showTestModeModal={showTestModeModal}
+        setShowHomeModeSheet={setShowHomeModeSheet}
+        soundEnabled={soundEnabled}
+        toggleSound={toggleSound}
+        socialCenterEnabled={socialFlags.centerEnabled}
+        socialCashAvailable={socialCashAvailable}
+        socialCounts={socialCounts}
+        socialSearchCounts={socialSearchCounts}
+        socialAppointmentCounts={socialAppointmentCounts}
+        multiplayerRoom={multiplayerRoom}
+        localPlayerId={localPlayerId}
+        localPlayerName={localPlayerName}
+        renderMultiplayerScreen={renderMultiplayerScreen}
+        incomingInvitations={incomingInvitations}
+        onAcceptInvitation={handleAcceptInvitationUnified}
+        onDeclineInvitation={handleDeclineInvitationUnified}
+        onDismissInvitation={handleDismissInvitationUnified}
+        onBlockInvitation={handleBlockInvitationUnified}
+        onResumeSocialTable={handleResumeSocialTable}
+        onJoinRoom={handleJoinRoom}
+        onCreateRoom={handleCreateRoom}
+        onOpenCashTable={handleOpenCashTable}
+        onDismissKoraHunterAlert={handleDismissKoraHunterAlertUnified}
+        pushOptIn={pushOptIn}
+        updateAvailable={updateAvailable}
+        isAppReloading={isAppReloading}
+        forceReload={forceReload}
+        versionStatus={versionStatus}
+        dismissedVersionBanner={dismissedVersionBanner}
+        setDismissedVersionBanner={setDismissedVersionBanner}
+        isSessionTakenOver={isSessionTakenOver}
+        arrivalCode={arrivalCode}
+        onArrivalJoin={handleArrivalJoin}
+        onArrivalLater={handleArrivalLater}
+        deepLinkWaitState={deepLinkWaitState}
+        onCancelDeepLink={handleCancelDeepLink}
+        triggerToast={triggerToast}
       />
-
-      {/* Page Social : invitations, amis, joueurs en ligne, tables */}
-      <AnimatePresence>
-        {isSocialOpen && socialFlags.centerEnabled && (
-          <ErrorBoundary
-            fallbackTitle="La page Social n'a pas pu s'ouvrir"
-            fallbackMessage="Ferme cette fenêtre puis réessaie."
-            onClose={() => setIsSocialOpen(false)}
-          >
-            <SocialScreen
-              onClose={() => {
-                setIsSocialOpen(false);
-                setSocialTarget(null);
-              }}
-              initialSubTab={socialTarget?.friendSubTab ? 'FRIENDS' : 'INVITATIONS'}
-              invitations={incomingInvitations}
-              onAccept={(inv) => {
-                if (!inv.cash) setIsSocialOpen(false);
-                void handleAcceptInvitationUnified(inv);
-              }}
-              onDecline={handleDeclineInvitationUnified}
-              onBlock={handleBlockInvitationUnified}
-              room={multiplayerRoom}
-              onResumeTable={handleResumeSocialTable}
-              onOpenMultiplayer={() => {
-                setIsSocialOpen(false);
-                setShowMultiplayerHub(true);
-              }}
-              onOpenKoraCash={() => {
-                setIsSocialOpen(false);
-                setIsKoraCashOpen(true);
-              }}
-              onOpenKoraCashWallet={() => {
-                setIsSocialOpen(false);
-                setKoraCashInitialTab('wallet');
-                setIsKoraCashOpen(true);
-              }}
-              onJoinCode={async (code) => {
-                const res = await handleJoinRoom(code, localPlayerName);
-                if (res.success) {
-                  setIsSocialOpen(false);
-                  const current = wsService.getCurrentRoom();
-                  if (current && current.status !== 'LOBBY') setCurrentScreen('GAME');
-                }
-                return res;
-              }}
-              cashAvailable={socialCashAvailable}
-              localPlayerId={localPlayerId}
-              onCreateRoom={handleCreateRoom}
-              initialFriendSubTab={socialTarget?.friendSubTab}
-            />
-          </ErrorBoundary>
-        )}
-      </AnimatePresence>
-
-      {/* Native Full-Screen Multiplayer Screen (Hub & Lobby) */}
-      <AnimatePresence>
-        {(showMultiplayerHub || (showMultiplayerLobby && Boolean(multiplayerRoom))) && (
-          renderMultiplayerScreen()
-        )}
-      </AnimatePresence>
-
-      {/* Player Profile & Palmarès Native Fullscreen Screen */}
-      <AnimatePresence>
-        {isProfileModalOpen && (
-          <ErrorBoundary
-            fallbackTitle="Le profil n'a pas pu s'ouvrir"
-            fallbackMessage="Ferme cette fenêtre puis réessaie."
-            onClose={() => setIsProfileModalOpen(false)}
-          >
-            <PlayerProfileScreen
-              isOpen={true}
-              onClose={() => setIsProfileModalOpen(false)}
-              sourceScreen={currentScreen}
-              isGameActive={currentScreen === 'GAME' && gameState.phase !== 'SETUP' && gameState.phase !== 'MANCHE_OVER'}
-              isMultiplayer={isOnlineActive}
-              gamePlayerCount={activeGameState.players?.length || 4}
-              soundEnabled={soundEnabled}
-              onToggleSound={toggleSound}
-              onOpenLeaderboard={() => setIsLeaderboardOpen(true)}
-              initialTab={profileInitialTab}
-              onOpenKoraCash={
-                currentScreen === 'HOME'
-                  ? () => {
-                      setIsProfileModalOpen(false);
-                      setIsKoraCashOpen(true);
-                    }
-                  : undefined
-              }
-            />
-          </ErrorBoundary>
-        )}
-      </AnimatePresence>
-
-      {/* Global Leaderboard & Palmarès Modal (Lot 4) */}
-      <AnimatePresence>
-        {isLeaderboardOpen && (
-          <GlobalLeaderboardModal
-            isOpen={true}
-            onClose={() => setIsLeaderboardOpen(false)}
-            onOpenProfile={() => {
-              setIsLeaderboardOpen(false);
-              setIsProfileModalOpen(true);
-            }}
-          />
-        )}
-      </AnimatePresence>
-
-      {/* Page Kora Cash */}
-      <AnimatePresence>
-        {isKoraCashOpen && (
-          <ErrorBoundary>
-            <KoraCashScreen
-              inviteCode={cashInviteCode}
-              initialTab={koraCashInitialTab}
-              onInviteDone={clearCashInvite}
-              onClose={() => {
-                setIsKoraCashOpen(false);
-                setKoraCashInitialTab(undefined);
-                clearCashInvite();
-              }}
-              onOpenCashTable={(request) => handleOpenCashTable(request, localPlayerName)}
-              onOpenSocial={
-                socialFlags.centerEnabled
-                  ? () => {
-                      setIsKoraCashOpen(false);
-                      setKoraCashInitialTab(undefined);
-                      setIsSocialOpen(true);
-                    }
-                  : undefined
-              }
-              onResumeCashTable={(roomCode) => {
-                void handleJoinRoom(roomCode, localPlayerName).then((res) => {
-                  if (!res.success) {
-                    triggerToast(res.error || 'Retour à la table impossible.');
-                    return;
-                  }
-                  const current = wsService.getCurrentRoom();
-                  if (current && current.status !== 'LOBBY') setCurrentScreen('GAME');
-                });
-              }}
-            />
-          </ErrorBoundary>
-        )}
-      </AnimatePresence>
-
-      {/* Barre de navigation principale */}
-      <BottomNavBar
-        isVisible={isBottomNavVisible({
-          isOnHomeScreen: currentScreen === 'HOME',
-          isInRoomLobby: showMultiplayerLobby,
-          isSecondaryScreenOpen:
-            showRulesModal ||
-            isNotificationScreenOpen ||
-            showSetupModal ||
-            showSavedSessionsModal ||
-            showTestModeModal ||
-            showInstallModal,
-        })}
-        socialEnabled={socialFlags.centerEnabled}
-        socialBadge={totalInvitations(socialCounts) + totalInvitations(socialSearchCounts) + totalInvitations(socialAppointmentCounts)}
-        activeItem={activeBottomNavItem({ leaderboard: isLeaderboardOpen, profile: isProfileModalOpen, koraCash: isKoraCashOpen, social: isSocialOpen })}
-        onNavigate={(item) => {
-          setShowHomeModeSheet(false);
-          setShowMultiplayerHub(false);
-          setIsLeaderboardOpen(item === 'leaderboard');
-          setIsProfileModalOpen(item === 'profile');
-          setIsKoraCashOpen(item === 'koraCash');
-          setIsSocialOpen(item === 'social');
-        }}
-      />
-
-      {/* Écran plein « Notifications » (ouvert par la cloche) */}
-      <AnimatePresence>
-        {isNotificationScreenOpen && <NotificationHistoryScreen onClose={() => notificationScreen.close()} />}
-      </AnimatePresence>
-
-      {/* Pile de notifications unique : invitation, alerte Kora, toasts, mise à jour, version */}
-      <TopNotificationStack>
-        <DirectInviteToast
-          invitations={incomingInvitations}
-          onAccept={handleAcceptInvitationUnified}
-          onDecline={handleDeclineInvitationUnified}
-          onDismiss={handleDismissInvitationUnified}
-          onBlock={handleBlockInvitationUnified}
-          compact={currentScreen === 'GAME'}
-          willSaveSolo={currentScreen === 'GAME' && !isMultiplayerMode}
-        />
-
-        {currentScreen === 'GAME' && (
-          <KoraHunterAlertBanner
-            show={Boolean(activeGameState.showKoraHunterAlert)}
-            onDismiss={handleDismissKoraHunterAlertUnified}
-          />
-        )}
-
-        {pushOptIn.visible && (
-          <PushOptInBanner busy={pushOptIn.busy} onEnable={pushOptIn.enable} onLater={pushOptIn.later} />
-        )}
-
-        <NotificationViewport />
-
-        <UpdateNotificationBanner
-          updateAvailable={updateAvailable}
-          isReloading={isAppReloading}
-          onUpdateNow={() => forceReload(true)}
-          isGameActive={isGamePlaying}
-        />
-
-        {versionStatus?.updateRecommended && versionStatus?.isProtocolCompatible !== false && !dismissedVersionBanner && (
-          <div className="pointer-events-auto w-[calc(100%-1.5rem)] max-w-sm rounded-2xl border border-amber-500/50 bg-slate-900/95 p-3 text-amber-300 shadow-xl backdrop-blur-md flex items-center justify-between gap-3">
-            <div className="flex min-w-0 items-center gap-2 text-xs font-medium">
-              <span className="text-base">🚀</span>
-              <span>Nouvelle version disponible ({versionStatus.serverVersion || '2.5.22'}).</span>
-            </div>
-            <div className="flex shrink-0 items-center gap-1">
-              <button
-                type="button"
-                onClick={() => window.location.reload()}
-                className="min-h-[44px] rounded-xl bg-amber-500 px-3 text-xs font-black text-slate-950 transition hover:bg-amber-400 active:scale-95"
-              >
-                Recharger
-              </button>
-              <button
-                type="button"
-                aria-label="Masquer l'avertissement"
-                onClick={() => setDismissedVersionBanner(true)}
-                className="flex h-11 w-11 items-center justify-center rounded-lg text-slate-400 transition hover:text-white"
-              >
-                ✕
-              </button>
-            </div>
-          </div>
-        )}
-      </TopNotificationStack>
-
-      {arrivalCode && (
-        <JoinArrivalCard code={arrivalCode} initialName={localPlayerName} onJoin={handleArrivalJoin} onLater={handleArrivalLater} />
-      )}
-
-      {/* Deep Link Joining Overlay */}
-      {deepLinkWaitState?.active && (
-        <JoinProgressIndicator
-          variant="overlay"
-          roomCode={deepLinkWaitState.roomCode}
-          elapsedSeconds={deepLinkWaitState.elapsedSeconds}
-          onCancel={handleCancelDeepLink}
-        />
-      )}
-
-      {/* Critical Version Negotiation Overlay (Tier 1 - Strict Protocol Mismatch) */}
-      {versionStatus?.isProtocolCompatible === false && (
-        <div className="fixed inset-0 z-[99999] bg-slate-950/95 backdrop-blur-lg flex items-center justify-center p-4 text-center">
-          <div className="max-w-md w-full bg-slate-900 border-2 border-rose-500/80 rounded-3xl p-6 shadow-2xl flex flex-col items-center gap-4">
-            <div className="w-16 h-16 rounded-full bg-rose-500/20 text-rose-400 border border-rose-500/40 flex items-center justify-center text-3xl font-black">
-              ⚠️
-            </div>
-            <h2 className="text-xl font-black text-white">Mise à jour requise</h2>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Une nouvelle version du jeu est disponible.
-            </p>
-            <p className="text-xs text-amber-400 font-bold bg-amber-500/10 border border-amber-500/20 px-3 py-2 rounded-xl">
-              Recharge le jeu pour continuer.
-            </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full py-3.5 rounded-2xl bg-rose-500 text-white font-black text-sm hover:bg-rose-600 transition shadow-lg cursor-pointer"
-            >
-              Recharger le jeu
-            </button>
-          </div>
-        </div>
-      )}
-
-      {/* Session Takeover Overlay (Tier 1 - Strict Reconnect Conflict) */}
-      {isSessionTakenOver && (
-        <div className="fixed inset-0 z-[99999] bg-slate-950/95 backdrop-blur-lg flex items-center justify-center p-4 text-center">
-          <div className="max-w-md w-full bg-slate-900 border-2 border-amber-500/80 rounded-3xl p-6 shadow-2xl flex flex-col items-center gap-4">
-            <div className="w-16 h-16 rounded-full bg-amber-500/20 text-amber-400 border border-amber-500/40 flex items-center justify-center text-3xl font-black">
-              <LogOut className="w-8 h-8" />
-            </div>
-            <h2 className="text-xl font-black text-white">Jeu en cours sur un autre onglet</h2>
-            <p className="text-xs text-slate-300 leading-relaxed">
-              Ton compte a été connecté sur un autre onglet ou un autre appareil. Par mesure de sécurité et pour éviter les conflits, cette session a été mise en pause.
-            </p>
-            <p className="text-xs text-amber-400 font-bold bg-amber-500/10 border border-amber-500/20 px-3 py-2 rounded-xl">
-              Si tu souhaites reprendre la partie sur cet écran, clique sur le bouton ci-dessous pour forcer la reconnexion.
-            </p>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="w-full py-3.5 rounded-2xl bg-amber-500 text-slate-950 font-black text-sm hover:bg-amber-400 transition shadow-lg cursor-pointer flex items-center justify-center gap-2"
-            >
-              <RefreshCw className="w-4 h-4" />
-              Reprendre la partie ici
-            </button>
-          </div>
-        </div>
-      )}
     </div>
   );
 }
