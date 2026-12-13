@@ -711,7 +711,7 @@ class WebSocketService {
                 roomCode: this.activeRoomCode,
                 playerId: pid,
                 playerName: pname,
-                reconnectToken,
+                reconnectToken: reconnectToken ?? undefined,
               });
             } else {
               // Flush all surviving messages immediately (or route to pendingAuthMessages if waiting for AUTH_CONFIRMED)

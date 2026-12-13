@@ -92,6 +92,7 @@ function runDuel(
       }
 
       const { winnerPlay } = determineTrickWinner(currentPlays, leadSuit);
+      if (!winnerPlay) throw new Error('winnerPlay missing');
       const winnerIdx = winnerPlay.playerIndex;
       players[winnerIdx].tricksWonInRound++;
 
@@ -217,6 +218,7 @@ function run4PlayerMatch(targetDiff: AIDifficulty, otherDiff: AIDifficulty, numD
       }
 
       const { winnerPlay } = determineTrickWinner(currentPlays, leadSuit);
+      if (!winnerPlay) throw new Error('winnerPlay missing');
       const winnerIdx = winnerPlay.playerIndex;
       players[winnerIdx].tricksWonInRound++;
 

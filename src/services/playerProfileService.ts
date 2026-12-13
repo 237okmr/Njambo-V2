@@ -32,7 +32,7 @@ import { computeCatchUpStep, CATCHUP_MAX_STEPS } from './profileCatchUp';
 let authReadyPromise: Promise<void> | null = null;
 export function waitForAuthReady(): Promise<void> {
   if (!authReadyPromise) {
-    authReadyPromise = (auth as any).authStateReady
+    const ready: Promise<void> = (auth as any).authStateReady
       ? (auth as any).authStateReady()
       : new Promise<void>((resolve) => {
           const unsub = onAuthStateChanged(auth, () => {
@@ -42,6 +42,8 @@ export function waitForAuthReady(): Promise<void> {
           // Filet de sécurité : ne jamais bloquer indéfiniment si l'écouteur ne se déclenche pas.
           setTimeout(resolve, 5000);
         });
+    authReadyPromise = ready;
+    return ready;
   }
   return authReadyPromise;
 }
@@ -1837,7 +1839,7 @@ export const playerProfileService = {
           if (h.recordType === 'PARTIE') {
             eventPotential = computeEventMasteryScore({
               mode: h.mode,
-              difficulty: h.difficulty ?? h.aiDifficulty,
+              difficulty: h.difficulty ?? (h as { aiDifficulty?: typeof h.difficulty }).aiDifficulty,
               partiesWon: 1,
               koras: h.winType === 'KORA' ? 1 : 0,
               doubleKoras: h.winType === 'DOUBLE_KORA' ? 1 : 0,
@@ -1845,7 +1847,7 @@ export const playerProfileService = {
           } else if (h.isMancheFinalWin === true || h.isMancheOver || !h.recordType) {
             eventPotential = computeEventMasteryScore({
               mode: h.mode,
-              difficulty: h.difficulty ?? h.aiDifficulty,
+              difficulty: h.difficulty ?? (h as { aiDifficulty?: typeof h.difficulty }).aiDifficulty,
               isMancheWinner: true,
               isForfeitWin: h.winType === 'FORFEIT',
               koras: h.winType === 'KORA' ? 1 : 0,
@@ -2262,13 +2264,13 @@ export const playerProfileService = {
           });
         }
       } else if (item.recordType === 'MANCHE' || !item.recordType) {
-        newStats.manchesPlayed += 1;
+        newStats.manchesPlayed = (newStats.manchesPlayed || 0) + 1;
         if (item.isWinner) {
-          newStats.manchesWon += 1;
+          newStats.manchesWon = (newStats.manchesWon || 0) + 1;
           if (item.mode === 'MULTIPLAYER') {
-            newStats.multiplayerManchesWon += 1;
+            newStats.multiplayerManchesWon = (newStats.multiplayerManchesWon || 0) + 1;
           } else {
-            newStats.soloManchesWon += 1;
+            newStats.soloManchesWon = (newStats.soloManchesWon || 0) + 1;
             const diff = (item.difficulty || '').toUpperCase();
             if (diff === 'EXPERT' || diff === 'GRAND_MASTER' || diff === 'HARD') {
               newStats.soloManchesWonHard = (newStats.soloManchesWonHard || 0) + 1;

@@ -452,7 +452,7 @@ test('notifyHostPlayerJoined throttling rules', () => {
 
   // 3. Try 2nd push immediately (< 2 minutes) -> blocked
   let canSend2 = false;
-  if (!room.players[0].connected && (now - room.lastJoinPushTime >= 120000) && room.joinPushCount < 3) {
+  if (!room.players[0].connected && (now - (room.lastJoinPushTime ?? 0) >= 120000) && room.joinPushCount < 3) {
     canSend2 = true;
   }
   assert.equal(canSend2, false, 'Second push immediately blocked by 2 min throttle');
@@ -460,7 +460,7 @@ test('notifyHostPlayerJoined throttling rules', () => {
   // 4. Try after 2 minutes -> allowed
   const later = now + 125000;
   let canSend3 = false;
-  if (!room.players[0].connected && (later - room.lastJoinPushTime >= 120000) && room.joinPushCount < 3) {
+  if (!room.players[0].connected && (later - (room.lastJoinPushTime ?? 0) >= 120000) && room.joinPushCount < 3) {
     canSend3 = true;
     room.lastJoinPushTime = later;
     room.joinPushCount = (room.joinPushCount || 0) + 1;

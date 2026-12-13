@@ -94,7 +94,7 @@ export function maskOpponentCards(room: MultiplayerRoom, viewerPlayerId: string)
   if (room.instantWinReveal) {
     clonedRoom.instantWinReveal = JSON.parse(JSON.stringify(room.instantWinReveal));
   }
-  if (room.gameState.instantWinReveal) {
+  if (room.gameState?.instantWinReveal) {
     clonedRoom.gameState.instantWinReveal = JSON.parse(JSON.stringify(room.gameState.instantWinReveal));
   }
 
@@ -544,7 +544,7 @@ export class ServerGameEngine {
     const cfg = this.getConfig(activeRoomState);
     const payout = applyPartiePayout({
       capitals: (gs.players || []).map((p) => p.capital),
-      isEliminated: (gs.players || []).map((p) => p.isEliminated || p.isForfeit),
+      isEliminated: (gs.players || []).map((p) => Boolean(p.isEliminated || p.isForfeit)),
       winnerIndex,
       pot: gs.pot,
       baseBet: gs.baseBet,
@@ -1083,7 +1083,7 @@ export class ServerGameEngine {
         })()
       : applyPartiePayout({
           capitals: (gs.players || []).map((p) => p.capital),
-          isEliminated: (gs.players || []).map((p) => p.isEliminated || p.isForfeit),
+          isEliminated: (gs.players || []).map((p) => Boolean(p.isEliminated || p.isForfeit)),
           exemptFromPenalty: nonParticipatingMask,
           winnerIndex: partieWinnerIndex,
           pot: gs.pot,
@@ -2440,7 +2440,7 @@ export class ServerGameEngine {
 
       const payout = applyPartiePayout({
         capitals: (gs.players || []).map((p) => p.capital),
-        isEliminated: (gs.players || []).map((p) => p.isEliminated || p.isForfeit),
+        isEliminated: (gs.players || []).map((p) => Boolean(p.isEliminated || p.isForfeit)),
         winnerIndex,
         pot: gs.pot,
         baseBet: gs.baseBet,

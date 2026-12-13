@@ -419,7 +419,7 @@ export const KatikaAiChatProvider: React.FC<{ children: React.ReactNode }> = ({ 
           }
         } else {
           // Pour les visuels créatifs sans demande de statistiques, on évite d'envoyer un snapshot lourd
-          snapshotToSend = undefined;
+          snapshotToSend = null;
         }
 
         const imagePayload = options.image

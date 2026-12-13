@@ -1539,7 +1539,7 @@ interface ThreadListItemProps {
   onTogglePin: () => void;
   onDelete: () => void;
   canDelete: boolean;
-  renameInputRef: React.RefObject<HTMLInputElement>;
+  renameInputRef: React.RefObject<HTMLInputElement | null>;
 }
 
 const ThreadListItem: React.FC<ThreadListItemProps> = ({

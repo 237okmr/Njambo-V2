@@ -51,7 +51,7 @@ function fakeRuntime(balances: Record<string, number>, overrides?: { open?: bool
     getAccess: async () => ({ open: overrides?.open ?? true, settings: { ...DEFAULT_CASH_TABLE_SETTINGS, enabled: overrides?.open ?? true } }),
     hasConsent: async () => overrides?.consent ?? true,
     checkEntry: async () => entryRefusal.current,
-    recordPartieOutcomes: async (outcomes) => void pairOutcomes.push(...outcomes),
+    recordPartieOutcomes: async (outcomes: typeof pairOutcomes) => void pairOutcomes.push(...outcomes),
   });
   return { book, wallets, lines, seats, parties, entryRefusal, pairOutcomes };
 }

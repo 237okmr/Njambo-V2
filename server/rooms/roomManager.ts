@@ -2072,7 +2072,7 @@ export class RoomManager {
 
     // Prérogative katika, jamais un réglage de l'hôte : toujours recalculée en direct pour que tout
     // changement dans katika s'applique immédiatement, y compris aux tables déjà ouvertes.
-    if (this.getRequireGoogleAuthForRoom(room.isPublic) && !existingPlayer && msg.isGuest) {
+    if (this.getRequireGoogleAuthForRoom(Boolean(room.isPublic)) && !existingPlayer && msg.isGuest) {
       this.sendMessage(client.socket, {
         type: 'ERROR',
         errorCode: 'JOIN_REFUSED',
@@ -5055,7 +5055,7 @@ export class RoomManager {
             name: p.name,
             isHost: p.isHost,
             isHuman: p.isHuman,
-            connected: p.connected,
+            connected: p.connected !== false,
             score: p.score,
             capital: gsPlayer?.capital ?? room.initialCapital,
             cardsLeft: p.hand ? p.hand.length : 0,
@@ -5382,7 +5382,7 @@ export class RoomManager {
           fillWithBots: room.fillWithBots,
           baseBet: room.baseBet,
           initialCapital: room.initialCapital,
-          turnTimerSeconds: room.turnTimerSeconds,
+          turnTimerSeconds: room.turnTimerSeconds ?? this.engineConfig.turnTimerSeconds,
           enableDoubleKora: room.enableDoubleKora,
           enableUnder21: room.enableUnder21,
           createdAt: room.createdAt,
@@ -5395,8 +5395,8 @@ export class RoomManager {
     });
 
     return list.sort((a, b) => {
-      const aActive = !a.hostAbsent && a.humanPlayersCount > 0;
-      const bActive = !b.hostAbsent && b.humanPlayersCount > 0;
+      const aActive = !a.hostAbsent && (a.humanPlayersCount ?? 0) > 0;
+      const bActive = !b.hostAbsent && (b.humanPlayersCount ?? 0) > 0;
       if (aActive !== bActive) {
         return aActive ? -1 : 1;
       }

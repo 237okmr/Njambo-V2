@@ -15,7 +15,7 @@ import { PARAM_BY_KEY } from '../engine/engineParams';
 import { getFirebaseAdminAppDb, getFirebaseAdminAuth, setAdminUserClaim, verifyFirebaseIdToken } from '../firebaseAdmin';
 import { isActivityFailure, katikaActivityData, readStopThreshold, toActivityBucket } from '../katika/activityData';
 import { adminRegistry, listAdminEntries, readAdminEntry, writeAdminEntry } from '../katika/adminRegistry';
-import { ADMIN_TEMPLATES, isAllowed, isTemplateId, KatikaPermission, PERMISSION_LABELS, routeRequirement, sanitizePermissions } from '../katika/adminRights';
+import { ADMIN_TEMPLATES, AdminTemplateId, isAllowed, isTemplateId, KatikaPermission, PERMISSION_LABELS, routeRequirement, sanitizePermissions } from '../katika/adminRights';
 import { createAiLimiter } from '../katika/aiLimiter';
 import { buildClientAudit, katikaAuditStore, mergeAuditLogs } from '../katika/auditStore';
 import { getClientReads } from '../katika/clientReads';
@@ -118,7 +118,8 @@ export function registerKatikaAdminRoutes(app: Express): void {
     if (Array.isArray(body?.permissions)) {
       return { template: isTemplateId(body.template) ? body.template : 'CUSTOM', permissions: sanitizePermissions(body.permissions) };
     }
-    const template = isTemplateId(body?.template) ? body.template : 'READ_ONLY';
+    const rawTemplate: unknown = body?.template;
+    const template: AdminTemplateId = isTemplateId(rawTemplate) ? rawTemplate : 'READ_ONLY';
     return { template, permissions: [...ADMIN_TEMPLATES[template].permissions] };
   }
 

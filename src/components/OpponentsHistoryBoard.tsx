@@ -109,12 +109,13 @@ export const OpponentsHistoryBoard: React.FC<OpponentsHistoryBoardProps> = ({
           if (tIdx < 5) {
             const foundPlay = (trick?.plays || []).find(isPlayForPlayer);
             if (foundPlay) {
-              const wasWinner =
+              const wasWinner = Boolean(
                 trick.winnerIndex === playerIndex ||
                 (trick.winnerName &&
                   player.name &&
                   trick.winnerName.trim().toLowerCase().split(' ')[0] ===
-                    player.name.trim().toLowerCase().split(' ')[0]);
+                    player.name.trim().toLowerCase().split(' ')[0])
+              );
               completedPlays.push({
                 card: foundPlay.card,
                 wasWinner,

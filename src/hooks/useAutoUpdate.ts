@@ -166,13 +166,16 @@ export function useAutoUpdate(isGameActive: boolean = false) {
 
         const registrations = await navigator.serviceWorker.getRegistrations();
 
+        const readWaiting = (r: ServiceWorkerRegistration): ServiceWorker | null => r.waiting;
         for (const reg of registrations) {
-          if (reg.waiting) {
-            reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+          const waiting = readWaiting(reg);
+          if (waiting) {
+            waiting.postMessage({ type: 'SKIP_WAITING' });
           } else {
             await reg.update().catch(() => {});
-            if (reg.waiting) {
-              reg.waiting.postMessage({ type: 'SKIP_WAITING' });
+            const nextWaiting = readWaiting(reg);
+            if (nextWaiting) {
+              nextWaiting.postMessage({ type: 'SKIP_WAITING' });
             }
           }
         }

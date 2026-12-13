@@ -136,8 +136,9 @@ describe('Auto-réparation de l\'identité client sur SESSION_READY', () => {
     assert.strictEqual(roomUpdateReceived, null, 'onRoomUpdate(null) doit être émis pour fermer la table');
 
     // User must be notified
-    assert.ok(errorNotified, 'Une notification d\'erreur doit être émise');
-    assert.strictEqual(errorNotified!.code, 'SESSION_RESET');
+    const notified = errorNotified as { error: string; code?: string } | null;
+    assert.ok(notified, 'Une notification d\'erreur doit être émise');
+    assert.strictEqual(notified.code, 'SESSION_RESET');
 
     // Identity must be updated so rejoining works
     assert.strictEqual(getPlayerId(), newServerId);
