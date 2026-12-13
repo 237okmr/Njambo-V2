@@ -9,7 +9,7 @@
 //     fichiers de version du dépôt) ;
 //  4. lance le vrai serveur (server.ts) en mode production, avec un environnement minimal :
 //     aucun secret, aucun identifiant Google.
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
@@ -18,6 +18,18 @@ import { fileURLToPath } from 'node:url';
 
 const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', '..');
 const FIREBASE_TOOLS = 'firebase-tools@15.36.0';
+const IS_WIN = process.platform === 'win32';
+const WIN_BASE_ENV_KEYS = ['SystemRoot', 'ComSpec', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'TEMP', 'TMP', 'JAVA_HOME'];
+
+function minimalEnv(extra = {}) {
+  const env = { PATH: process.env.PATH, HOME: process.env.HOME };
+  if (IS_WIN) {
+    for (const key of WIN_BASE_ENV_KEYS) {
+      if (process.env[key] !== undefined) env[key] = process.env[key];
+    }
+  }
+  return { ...env, ...extra };
+}
 
 export function freePort() {
   return new Promise((resolve, reject) => {
@@ -57,21 +69,29 @@ function run(cmd, args, opts) {
 }
 
 function startLogged(cmd, args, opts) {
-  const child = spawn(cmd, args, { ...opts, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  const child = spawn(cmd, args, {
+    detached: !IS_WIN,
+    stdio: ['ignore', 'pipe', 'pipe'],
+    ...opts,
+  });
   let buf = '';
   const keep = (d) => {
     buf += d;
     if (buf.length > 20000) buf = buf.slice(-20000);
   };
-  child.stdout.on('data', keep);
-  child.stderr.on('data', keep);
+  child.stdout?.on('data', keep);
+  child.stderr?.on('data', keep);
   return { child, logs: () => buf };
 }
 
 function killGroup(child) {
   if (!child || child.exitCode !== null) return;
   try {
-    process.kill(-child.pid, 'SIGTERM');
+    if (IS_WIN) {
+      spawnSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { stdio: 'ignore' });
+    } else {
+      process.kill(-child.pid, 'SIGTERM');
+    }
   } catch {
     // déjà arrêté
   }
@@ -98,7 +118,11 @@ export async function startStack() {
   const stop = async () => {
     for (const c of children) killGroup(c);
     await new Promise((r) => setTimeout(r, 500));
-    fs.rmSync(tmp, { recursive: true, force: true });
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true, maxRetries: 5, retryDelay: 200 });
+    } catch {
+      // Sur Windows, un descripteur peut encore libérer en retard.
+    }
   };
 
   try {
@@ -114,10 +138,11 @@ export async function startStack() {
         emulators: { firestore: { host: '127.0.0.1', port: emuPort }, ui: { enabled: false } },
       })
     );
-    const emu = startLogged('npx', ['--yes', FIREBASE_TOOLS, 'emulators:start', '--only', 'firestore', '--project', 'demo-njambo'], {
-      cwd: emuDir,
-      env: { PATH: process.env.PATH, HOME: process.env.HOME },
-    });
+    const emu = startLogged(
+      IS_WIN ? 'npx.cmd' : 'npx',
+      ['--yes', FIREBASE_TOOLS, 'emulators:start', '--only', 'firestore', '--project', 'demo-njambo'],
+      { cwd: emuDir, env: minimalEnv(), shell: IS_WIN }
+    );
     children.push(emu.child);
 
     // 2. Copie de l'application
@@ -128,7 +153,7 @@ export async function startStack() {
     }
     fs.mkdirSync(path.join(app, 'scripts'));
     fs.copyFileSync(path.join(REPO, 'scripts', 'oldBrowserCssFallback.ts'), path.join(app, 'scripts', 'oldBrowserCssFallback.ts'));
-    fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(app, 'node_modules'), 'dir');
+    fs.symlinkSync(path.join(REPO, 'node_modules'), path.join(app, 'node_modules'), IS_WIN ? 'junction' : 'dir');
     const realConfig = JSON.parse(fs.readFileSync(path.join(REPO, 'firebase-applet-config.json'), 'utf8'));
     fs.writeFileSync(
       path.join(app, 'firebase-applet-config.json'),
@@ -147,25 +172,24 @@ export async function startStack() {
     fs.writeFileSync(path.join(app, 'src', 'lib', 'firebase.ts'), testFirebaseModule(emuPort));
 
     // 3. Bundle de production (dans le dossier temporaire)
-    await run(path.join(REPO, 'node_modules', '.bin', 'vite'), ['build', '--outDir', 'dist', '--logLevel', 'error'], {
+    await run(process.execPath, [path.join(REPO, 'node_modules', 'vite', 'bin', 'vite.js'), 'build', '--outDir', 'dist', '--logLevel', 'error'], {
       cwd: app,
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, NODE_ENV: 'production' },
+      env: minimalEnv({ NODE_ENV: 'production' }),
     });
 
     // 4. Émulateur prêt, puis serveur réel
     await waitFor(async () => (await fetch(`http://127.0.0.1:${emuPort}/`)).ok, "démarrage de l'émulateur Firestore", 120000, emu.logs);
     const port = await freePort();
-    const srv = startLogged(path.join(REPO, 'node_modules', '.bin', 'tsx'), ['server.ts'], {
+    const srv = startLogged(process.execPath, ['--import', 'tsx', 'server.ts'], {
       cwd: app,
-      env: {
-        PATH: process.env.PATH,
-        HOME: process.env.HOME,
+      stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      env: minimalEnv({
         NODE_ENV: 'production',
         PORT: String(port),
         FIREBASE_PROJECT_ID: 'demo-njambo',
         GCLOUD_PROJECT: 'demo-njambo',
         FIRESTORE_EMULATOR_HOST: `127.0.0.1:${emuPort}`,
-      },
+      }),
     });
     children.push(srv.child);
     await waitFor(async () => (await fetch(`http://127.0.0.1:${port}/version.json`)).ok, 'démarrage du serveur', 90000, srv.logs);
@@ -174,9 +198,19 @@ export async function startStack() {
     const stopServer = () =>
       new Promise((resolve) => {
         if (srv.child.exitCode !== null) return resolve();
-        srv.child.once('exit', () => resolve());
-        killGroup(srv.child);
-        setTimeout(resolve, 20000);
+        const timer = setTimeout(() => {
+          killGroup(srv.child);
+          resolve();
+        }, 20000);
+        srv.child.once('exit', () => {
+          clearTimeout(timer);
+          resolve();
+        });
+        if (srv.child.connected) {
+          srv.child.send('shutdown');
+        } else {
+          killGroup(srv.child);
+        }
       });
     return { baseUrl: `http://127.0.0.1:${port}`, port, emulatorPort: emuPort, serverLogs: srv.logs, emulatorLogs: emu.logs, stopServer, stop };
   } catch (err) {

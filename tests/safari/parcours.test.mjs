@@ -23,7 +23,8 @@ let browser;
 
 before(async () => {
   stack = await startStack();
-  browser = await webkit.launch();
+  const headless = process.env.HEADLESS !== 'false';
+  browser = await webkit.launch({ headless });
 }, { timeout: 420000 });
 
 after(async () => {

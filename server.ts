@@ -84,6 +84,9 @@ async function startServer() {
   };
   process.on('SIGTERM', () => void gracefulShutdown('SIGTERM'));
   process.on('SIGINT', () => void gracefulShutdown('SIGINT'));
+  process.on('message', (msg) => {
+    if (msg === 'shutdown') void gracefulShutdown('IPC');
+  });
 
   // WebSocket Server Setup
   const wss = new WebSocketServer({ noServer: true });
