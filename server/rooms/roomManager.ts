@@ -5,7 +5,7 @@ import { ActiveRoomState, ServerGameEngine, maskOpponentCards, selectBotToReplac
 import { getEngineConfig, updateEngineConfig as applyEngineConfigUpdate, KatikaEngineConfig, DEFAULT_ENGINE_CONFIG } from '../engine/engineConfig';
 import { PARAM_BY_KEY, clampParamValue } from '../engine/engineParams';
 import { pushService, buildGameUrl } from '../pushService';
-import { DEFAULT_PRESENCE_SETTINGS, PresenceSettings, buildOnlinePlayers, isGoogleUserId, normalizePresenceSettings } from '../presence/onlinePlayersRules';
+import { PresenceSettings, normalizePresenceSettings } from '../presence/onlinePlayersRules';
 import { PresenceSettingsRuntime, firestorePresenceSettings } from '../presence/presenceSettingsStore';
 import { Appointment } from '../presence/appointmentsRules';
 import { AppointmentsRuntime, firestoreAppointments } from '../presence/appointmentsStore';
@@ -31,8 +31,34 @@ import {
 } from '../presence/directInvitesHandlers';
 import { APP_VERSION } from '../../src/version';
 import { verifyFirebaseIdToken, getFirebaseAdminAppDb } from '../firebaseAdmin';
-import { randomBytes } from 'crypto';
-import { FreeOpenTable, OpenTableRoomView, buildCashOpenLevels, buildFreeOpenTables } from './openTablesRules';
+import type { PresenceAndTablesContext } from '../presence/presenceAndTablesHandlers';
+import {
+  handleHeartbeatPresence as handleHeartbeatPresenceImpl,
+  handleGetFriendsPresence as handleGetFriendsPresenceImpl,
+  handleGetOnlinePlayers as handleGetOnlinePlayersImpl,
+  mayViewCashLevels as mayViewCashLevelsImpl,
+  handleGetOpenTables as handleGetOpenTablesImpl,
+  handleResolveOpenTable as handleResolveOpenTableImpl,
+  handleGetPresenceSettings as handleGetPresenceSettingsImpl,
+  handleSetPresenceSettings as handleSetPresenceSettingsImpl,
+} from '../presence/presenceAndTablesHandlers';
+import type { AuditLogEntry, MatchHistoryRecord, PlayerSanctionRecord, RoomAdminContext } from './roomAdminHandlers';
+import {
+  getActivePlayerSanction as getActivePlayerSanctionImpl,
+  recordPlayerForfeit as recordPlayerForfeitImpl,
+  recordPlayerGameCompleted as recordPlayerGameCompletedImpl,
+  addAuditLog as addAuditLogImpl,
+  banPlayer as banPlayerImpl,
+  updatePlayerChips as updatePlayerChipsImpl,
+  getPlayerSanctions as getPlayerSanctionsImpl,
+  getPlayerChipOverrides as getPlayerChipOverridesImpl,
+  recordFinishedMatch as recordFinishedMatchImpl,
+  getLiveTelemetry as getLiveTelemetryImpl,
+  adminKickPlayer as adminKickPlayerImpl,
+  adminCloseRoom as adminCloseRoomImpl,
+  adminResetRound as adminResetRoundImpl,
+  adminSendMessage as adminSendMessageImpl,
+} from './roomAdminHandlers';
 import { getCashTablesAccess, getLiveCashTableBook, hasCashTableConsent } from '../cash/cashTableStore';
 import { checkTableEntryAllowed, recordPartieOutcomes } from '../cash/protectionStore';
 import type { CashTableContext, CashTableRuntime } from '../cash/cashTableContext';
@@ -54,7 +80,6 @@ import {
 export type { CashTableRuntime } from '../cash/cashTableContext';
 import { saveKoraMoment } from './koraMomentStore';
 import { recordMultiplayerPartie } from './gameRecordStore';
-import { recordPresenceSeen } from './presenceDaily';
 import { shouldBotAcceptBetIncrease, BOT_BET_INCREASE_AGREE_EMOTES, BOT_BET_INCREASE_DECLINE_EMOTES } from '../../src/utils/ai';
 import { recordServerReads } from '../katika/readBudget';
 import { scheduleRoomSnapshot, deleteRoomSnapshot, saveRoomSnapshotNow, flushAllPendingSnapshots, loadRoomsAtBoot, hashReconnectToken } from './roomSnapshotStore';
@@ -251,27 +276,28 @@ export class RoomManager {
 
   private static playerChipOverrides = new Map<string, number>();
 
-  public static getActivePlayerSanction(playerId: string): {
-    status: 'ACTIVE' | 'WARNED' | 'BANNED';
-    sanctionType?: 'WARNING' | 'RESTRICT_CREATE_ROOM' | 'RESTRICT_JOIN_PRIVATE' | 'TEMP_BAN' | 'PERM_BAN';
-    banExpiresAt?: number | null;
-    bannedReason?: string;
-  } | null {
-    const sanction = this.playerSanctions.get(playerId);
-    if (!sanction) return null;
+  private static getRoomAdminContext(): RoomAdminContext {
+    return {
+      rooms: this.rooms,
+      roomStates: this.roomStates,
+      clients: this.clients,
+      matchHistory: this.matchHistory,
+      auditLogs: this.auditLogs,
+      playerSanctions: this.playerSanctions,
+      playerChipOverrides: this.playerChipOverrides,
+      getAuditSink: () => this.auditSink,
+      getEngineConfig: () => this.engineConfig,
+      sendMessage: (socket, message) => this.sendMessage(socket, message),
+      destroyRoom: (roomCode, reason) => this.destroyRoom(roomCode, reason),
+      broadcastRoomState: (roomCode) => this.broadcastRoomState(roomCode),
+      evaluateAutoStart: (roomCode) => this.evaluateAutoStart(roomCode),
+      getOrCreateActiveState: (roomCode, room) => this.getOrCreateActiveState(roomCode, room),
+      leaveCashTable: (room, roomCode, uid, state) => this.leaveCashTable(room, roomCode, uid, state as ActiveRoomState),
+    };
+  }
 
-    if (sanction.banExpiresAt && Date.now() >= sanction.banExpiresAt) {
-      if (sanction.status === 'BANNED' || sanction.sanctionType === 'TEMP_BAN') {
-        this.playerSanctions.delete(playerId);
-        return null;
-      }
-      sanction.status = 'ACTIVE';
-      sanction.sanctionType = undefined;
-      sanction.banExpiresAt = null;
-    }
-
-    if (sanction.status === 'ACTIVE' && !sanction.sanctionType) return null;
-    return sanction;
+  public static getActivePlayerSanction(playerId: string) {
+    return getActivePlayerSanctionImpl(this.getRoomAdminContext(), playerId);
   }
 
   public static getActiveGameForPlayer(playerId: string, excludeRoomCode?: string): { roomCode: string; room: MultiplayerRoom } | null {
@@ -287,105 +313,16 @@ export class RoomManager {
     return null;
   }
 
-  public static recordPlayerForfeit(playerId: string, reason: string): {
-    sanctionType?: 'WARNING' | 'RESTRICT_CREATE_ROOM' | 'RESTRICT_JOIN_PRIVATE' | 'TEMP_BAN';
-    expiresAt?: number | null;
-    message: string;
-  } {
-    const existing = this.playerSanctions.get(playerId) || {
-      status: 'ACTIVE',
-      consecutiveForfeits: 0,
-      totalForfeits: 0,
-      lastIncidentAt: 0,
-    };
-
-    const consecutive = (existing.consecutiveForfeits || 0) + 1;
-    const total = (existing.totalForfeits || 0) + 1;
-    const now = Date.now();
-
-    let status: 'ACTIVE' | 'WARNED' | 'BANNED' = 'ACTIVE';
-    let sanctionType: 'WARNING' | 'RESTRICT_CREATE_ROOM' | 'RESTRICT_JOIN_PRIVATE' | 'TEMP_BAN' | undefined;
-    let expiresAt: number | null = null;
-    let message = '';
-
-    const tempBanMinutes = Number(this.engineConfig.fairPlayTempBanMinutes ?? 60);
-    const restrictJoinMinutes = Number(this.engineConfig.fairPlayRestrictJoinMinutes ?? 30);
-    const restrictCreateMinutes = Number(this.engineConfig.fairPlayRestrictCreateMinutes ?? 15);
-
-    if (consecutive >= 5) {
-      status = 'BANNED';
-      sanctionType = 'TEMP_BAN';
-      expiresAt = now + tempBanMinutes * 60 * 1000;
-      message = `🚫 Sanction Fair-Play : Suspension temporaire du multijoueur pendant ${tempBanMinutes} minute${tempBanMinutes > 1 ? 's' : ''} pour abandons répétés.`;
-    } else if (consecutive === 4) {
-      status = 'WARNED';
-      sanctionType = 'RESTRICT_JOIN_PRIVATE';
-      expiresAt = now + restrictJoinMinutes * 60 * 1000;
-      message = `⚠️ Sanction Fair-Play : Restriction de rejoindre des tables privées pendant ${restrictJoinMinutes} minutes.`;
-    } else if (consecutive === 3) {
-      status = 'WARNED';
-      sanctionType = 'RESTRICT_CREATE_ROOM';
-      expiresAt = now + restrictCreateMinutes * 60 * 1000;
-      message = `⚠️ Sanction Fair-Play : Restriction de création de salon pendant ${restrictCreateMinutes} minutes.`;
-    } else if (consecutive === 2) {
-      status = 'WARNED';
-      sanctionType = 'WARNING';
-      message = `⚠️ Avertissement Fair-Play : 2 abandons consécutifs. Le prochain entraînera une suspension de création de salon (${restrictCreateMinutes} min).`;
-    } else {
-      status = 'WARNED';
-      sanctionType = 'WARNING';
-      message = 'ℹ️ Rappel Fair-Play : Quitter une partie en cours pénalise tes adversaires.';
-    }
-
-    this.playerSanctions.set(playerId, {
-      ...existing,
-      status,
-      sanctionType,
-      banExpiresAt: expiresAt,
-      consecutiveForfeits: consecutive,
-      totalForfeits: total,
-      lastIncidentAt: now,
-      bannedReason: message,
-    });
-
-    this.addAuditLog({
-      id: `log-${Date.now()}`,
-      timestamp: now,
-      type: 'KATIKA_ACTION',
-      severity: consecutive >= 3 ? 'WARNING' : 'INFO',
-      actor: 'Fair-Play Engine',
-      summary: `Forfait joueur (${playerId}) : ${consecutive} consécutif(s) ➔ ${sanctionType || 'Rappel'}`,
-      details: { playerId, reason, consecutive, total, sanctionType, expiresAt },
-    });
-
-    return { sanctionType, expiresAt, message };
+  public static recordPlayerForfeit(playerId: string, reason: string) {
+    return recordPlayerForfeitImpl(this.getRoomAdminContext(), playerId, reason);
   }
 
   public static recordPlayerGameCompleted(playerId: string): void {
-    const existing = this.playerSanctions.get(playerId);
-    if (existing) {
-      existing.consecutiveForfeits = 0;
-      if (existing.status === 'WARNED' && (!existing.banExpiresAt || Date.now() >= existing.banExpiresAt)) {
-        existing.status = 'ACTIVE';
-        existing.sanctionType = undefined;
-      }
-    }
+    recordPlayerGameCompletedImpl(this.getRoomAdminContext(), playerId);
   }
 
-  public static addAuditLog(log: {
-    id: string;
-    timestamp: number;
-    type: 'SERVER_ERROR' | 'ANOMALY' | 'KATIKA_ACTION' | 'AUTH' | 'CONFIG_CHANGE';
-    severity: 'INFO' | 'WARNING' | 'CRITICAL';
-    actor: string;
-    summary: string;
-    details?: Record<string, any>;
-  }) {
-    this.auditLogs.unshift(log);
-    if (this.auditLogs.length > 500) {
-      this.auditLogs.pop();
-    }
-    this.auditSink?.(log);
+  public static addAuditLog(log: AuditLogEntry): void {
+    addAuditLogImpl(this.getRoomAdminContext(), log);
   }
 
   /** Branche la conservation durable du journal (voir server/katika/auditStore.ts). */
@@ -398,89 +335,23 @@ export class RoomManager {
   }
 
   public static banPlayer(playerId: string, reason: string, banType: 'TEMPORARY' | 'PERMANENT', expiresAt?: number | null, actor: string = 'Katika Master'): void {
-    this.playerSanctions.set(playerId, {
-      status: 'BANNED',
-      bannedReason: reason,
-      banType,
-      banExpiresAt: expiresAt || null,
-    });
-
-    // Disconnect active socket immediately
-    const client = this.clients.get(playerId);
-    if (client && client.socket.readyState === WebSocket.OPEN) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'BANNED',
-        error: `Ton compte a été suspendu par le Katika. Motif : ${reason}`,
-      });
-      client.socket.close();
-    }
-
-    // Kick from active rooms
-    this.rooms.forEach((room, roomCode) => {
-      if ((room.players || []).some((p) => p.id === playerId)) {
-        this.adminKickPlayer(roomCode, playerId);
-      }
-    });
-
-    this.addAuditLog({
-      id: `log-${Date.now()}`,
-      timestamp: Date.now(),
-      type: 'KATIKA_ACTION',
-      severity: 'CRITICAL',
-      actor,
-      summary: `Sanction joueur (${playerId}) : BANNED (${banType})`,
-      details: { playerId, reason, banType, expiresAt },
-    });
+    banPlayerImpl(this.getRoomAdminContext(), playerId, reason, banType, expiresAt, actor);
   }
 
   public static updatePlayerChips(playerId: string, newBalance: number, reason: string, actor: string = 'Katika Master'): void {
-    this.playerChipOverrides.set(playerId, Math.max(0, newBalance));
-
-    this.addAuditLog({
-      id: `log-${Date.now()}`,
-      timestamp: Date.now(),
-      type: 'KATIKA_ACTION',
-      severity: 'WARNING',
-      actor,
-      summary: `Ajustement jetons pour (${playerId}) ➔ ${newBalance} FCFA`,
-      details: { playerId, newBalance, reason },
-    });
+    updatePlayerChipsImpl(this.getRoomAdminContext(), playerId, newBalance, reason, actor);
   }
 
-  public static getPlayerSanctions() {
-    const obj: Record<string, any> = {};
-    this.playerSanctions.forEach((val, key) => {
-      obj[key] = val;
-    });
-    return obj;
+  public static getPlayerSanctions(): Record<string, PlayerSanctionRecord> {
+    return getPlayerSanctionsImpl(this.getRoomAdminContext());
   }
 
-  public static getPlayerChipOverrides() {
-    const obj: Record<string, number> = {};
-    this.playerChipOverrides.forEach((val, key) => {
-      obj[key] = val;
-    });
-    return obj;
+  public static getPlayerChipOverrides(): Record<string, number> {
+    return getPlayerChipOverridesImpl(this.getRoomAdminContext());
   }
 
-  public static recordFinishedMatch(record: {
-    id: string;
-    mode: 'MULTIPLAYER';
-    playerCount: number;
-    winType: string;
-    winnerName: string;
-    winnerId?: string;
-    roundsCount: number;
-    potWon?: number;
-    createdAt: number;
-  }): void {
-    if (!this.matchHistory.some((m) => m.id === record.id)) {
-      this.matchHistory.unshift(record);
-      if (this.matchHistory.length > 200) {
-        this.matchHistory.pop();
-      }
-    }
+  public static recordFinishedMatch(record: MatchHistoryRecord): void {
+    recordFinishedMatchImpl(this.getRoomAdminContext(), record);
   }
 
   public static getMatchHistory() {
@@ -4900,361 +4771,36 @@ export class RoomManager {
     return this.rooms.size;
   }
 
-  public static getLiveTelemetry(): {
-    connectedSockets: number;
-    activeRooms: number;
-    lobbyRooms: number;
-    inGameRooms: number;
-    twoPlayersRooms: number;
-    threePlayersRooms: number;
-    fourPlayersRooms: number;
-    roomsList: Array<{
-      id: string;
-      hostName: string;
-      status: string;
-      playerCount: number;
-      maxPlayers: number;
-      baseBet?: number;
-      initialCapital?: number;
-      pot?: number;
-      turnTimerSeconds: number;
-      turnRemainingSeconds?: number;
-      dealerIndex?: number;
-      leadIndex?: number;
-      instantWinReveal?: any;
-      currentRound?: number;
-      currentTrickNumber?: number;
-      activePlayerIndex?: number | null;
-      activePlayerName?: string | null;
-      leadSuit?: string | null;
-      tableCards?: any[];
-      tricksHistory?: any[];
-      createdAt: number;
-      isPublic: boolean;
-      betIncreaseProposal?: any;
-      capacityExtensionProposal?: any;
-      integrationProposal?: any;
-      showKoraHunterAlert?: boolean;
-      hunterPlayerName?: string | null;
-      players: Array<{
-        id: string;
-        name: string;
-        isHost: boolean;
-        isHuman: boolean;
-        connected: boolean;
-        score: number;
-        capital?: number;
-        cardsLeft?: number;
-        hand?: any[];
-        tricksWonInRound?: number;
-        isEliminated?: boolean;
-        isFoldedInRound?: boolean;
-        aiStrategy?: string;
-      }>;
-    }>;
-    liveBetProposalsActive: number;
-    liveCapacityVotesActive: number;
-    liveKoraHunterAlertsActive: number;
-  } {
-    let connectedSockets = 0;
-    this.clients.forEach((c) => {
-      if (c.socket.readyState === WebSocket.OPEN) {
-        connectedSockets++;
-      }
-    });
-
-    let lobbyRooms = 0;
-    let inGameRooms = 0;
-    let twoPlayersRooms = 0;
-    let threePlayersRooms = 0;
-    let fourPlayersRooms = 0;
-    let liveBetProposalsActive = 0;
-    let liveCapacityVotesActive = 0;
-    let liveKoraHunterAlertsActive = 0;
-
-    const roomsList = Array.from(this.rooms.values()).map((room) => {
-      if (room.status === 'LOBBY') lobbyRooms++;
-      if (room.status === 'PLAYING') inGameRooms++;
-      if (room.maxPlayers === 2) twoPlayersRooms++;
-      else if (room.maxPlayers === 3) threePlayersRooms++;
-      else if (room.maxPlayers === 4) fourPlayersRooms++;
-
-      const gs = room.gameState;
-      const currentTrick = gs ? gs.currentTrick : null;
-
-      if (room.betIncreaseProposal) {
-        liveBetProposalsActive++;
-      }
-      if (room.capacityExtensionProposal && room.capacityExtensionProposal.status === 'VOTING') {
-        liveCapacityVotesActive++;
-      }
-      if (gs?.showKoraHunterAlert) {
-        liveKoraHunterAlertsActive++;
-      }
-
-      const hunterPlayer = gs?.showKoraHunterAlert
-        ? (gs.players || []).find((p) => p.tricksWonInRound >= 3 && !p.isEliminated && !p.isFoldedInRound)
-        : null;
-
-      return {
-        id: room.id,
-        hostName: room.hostName,
-        status: room.status,
-        playerCount: (room.players || []).length,
-        maxPlayers: room.maxPlayers,
-        baseBet: room.baseBet,
-        initialCapital: room.initialCapital,
-        pot: gs?.pot || 0,
-        turnTimerSeconds: room.turnTimerSeconds || 15,
-        turnRemainingSeconds: gs?.turnStartedAt
-          ? Math.max(0, (room.turnTimerSeconds || 15) - Math.floor((Date.now() - gs.turnStartedAt) / 1000))
-          : (room.turnTimerSeconds || 15),
-        dealerIndex: gs?.dealerIndex ?? 0,
-        leadIndex: gs?.leadIndex ?? 0,
-        instantWinReveal: gs?.instantWinReveal || null,
-        currentRound: gs?.partieCount || 1,
-        currentTrickNumber: currentTrick?.trickNumber || (gs?.tricksHistory?.length ? gs.tricksHistory.length + 1 : 1),
-        activePlayerIndex: gs?.currentTurnIndex ?? null,
-        activePlayerName: gs && gs.players[gs.currentTurnIndex] ? gs.players[gs.currentTurnIndex].name : null,
-        leadSuit: currentTrick?.leadSuit || null,
-        tableCards: currentTrick?.plays?.map((play) => ({
-          card: play.card,
-          playerName: play.playerName,
-          playerIndex: play.playerIndex,
-          isWinningSoFar: play.isWinningSoFar,
-          isLeadCard: play.isLeadCard,
-        })) || [],
-        tricksHistory: gs?.tricksHistory?.map((th) => ({
-          trickNumber: th.trickNumber,
-          winnerName: th.winnerName || 'Joueur',
-          winnerIndex: th.winnerIndex,
-          winningCard: th.winningCard || undefined,
-          plays: th.plays || [],
-        })) || [],
-        createdAt: room.createdAt,
-        isPublic: room.isPublic !== false,
-        betIncreaseProposal: room.betIncreaseProposal ? {
-          proposedBy: room.betIncreaseProposal.proposerId,
-          proposedByName: room.betIncreaseProposal.proposerName,
-          multiplier: room.baseBet > 0 ? (room.betIncreaseProposal.proposedBet / room.baseBet) : 1,
-          proposedBet: room.betIncreaseProposal.proposedBet,
-          status: 'PENDING',
-        } : null,
-        capacityExtensionProposal: room.capacityExtensionProposal ? {
-          proposedBy: room.capacityExtensionProposal.proposerId,
-          targetMaxPlayers: room.capacityExtensionProposal.newMaxPlayers,
-          status: room.capacityExtensionProposal.status,
-        } : null,
-        integrationProposal: room.integrationProposal || null,
-        showKoraHunterAlert: !!gs?.showKoraHunterAlert,
-        hunterPlayerName: hunterPlayer?.name || null,
-        players: (room.players || []).map((p, pIdx) => {
-          const gsPlayer = gs?.players?.find((gsp) => gsp.id === p.id) || gs?.players?.[pIdx];
-          return {
-            id: p.id,
-            name: p.name,
-            isHost: p.isHost,
-            isHuman: p.isHuman,
-            connected: p.connected !== false,
-            score: p.score,
-            capital: gsPlayer?.capital ?? room.initialCapital,
-            cardsLeft: p.hand ? p.hand.length : 0,
-            hand: p.hand || [],
-            tricksWonInRound: gsPlayer?.tricksWonInRound ?? p.tricksWonInRound ?? 0,
-            isEliminated: gsPlayer?.isEliminated ?? false,
-            isFoldedInRound: gsPlayer?.isFoldedInRound ?? false,
-            aiStrategy: (p as any).aiStrategy || (p as any).basePersonality,
-          };
-        }),
-      };
-    });
-
-    return {
-      connectedSockets,
-      activeRooms: this.rooms.size,
-      lobbyRooms,
-      inGameRooms,
-      twoPlayersRooms,
-      threePlayersRooms,
-      fourPlayersRooms,
-      liveBetProposalsActive,
-      liveCapacityVotesActive,
-      liveKoraHunterAlertsActive,
-      roomsList,
-    };
+  public static getLiveTelemetry() {
+    return getLiveTelemetryImpl(this.getRoomAdminContext());
   }
 
   /**
    * Katika Master Admin: Force kick a player from a room
    */
   public static adminKickPlayer(roomCode: string, playerId: string): boolean {
-    const room = this.rooms.get(roomCode);
-    if (!room) return false;
-
-    const playerIndex = (room.players || []).findIndex((p) => p.id === playerId);
-    if (playerIndex === -1) return false;
-
-    const player = room.players[playerIndex];
-
-    // Table Kora Cash : expulser = rendre le capital, sans bot à la place.
-    if (room.cash?.seats[playerId]?.open && (room.status === 'PLAYING' || room.status === 'PARTIE_OVER')) {
-      const state = this.getOrCreateActiveState(roomCode, room);
-      this.leaveCashTable(room, roomCode, playerId, state);
-      const kicked = this.clients.get(playerId);
-      if (kicked && kicked.socket.readyState === WebSocket.OPEN) {
-        this.sendMessage(kicked.socket, {
-          type: 'ERROR',
-          errorCode: 'BANNED',
-          error: 'Tu as été expulsé de la table par le Katika. Ton capital est revenu dans Kora Cash.',
-        });
-        kicked.socket.close();
-      }
-      return true;
-    }
-
-    // Disconnect their client if active
-    const client = this.clients.get(playerId);
-    if (client && client.socket.readyState === WebSocket.OPEN) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'BANNED',
-        error: 'Tu as été expulsé de la table par le Katika.',
-      });
-      client.socket.close();
-    }
-
-    // Remove player or replace with bot if game is running
-    room.players.splice(playerIndex, 1);
-
-    // If no players remain, clean up room
-    if ((room.players || []).length === 0) {
-      this.destroyRoom(roomCode, 'adminKickPlayer empty room');
-      return true;
-    }
-
-    // If host was kicked, assign next human or first player as host
-    if (room.hostId === playerId) {
-      const nextHost = (room.players || []).find((p) => p.isHuman) || room.players[0];
-      if (nextHost) {
-        room.hostId = nextHost.id;
-        room.hostName = nextHost.name;
-        nextHost.isHost = true;
-      }
-    }
-
-    this.broadcastRoomState(roomCode);
-    this.evaluateAutoStart(roomCode);
-    return true;
+    return adminKickPlayerImpl(this.getRoomAdminContext(), roomCode, playerId);
   }
 
   /**
    * Katika Master Admin: Force close a room
    */
   public static adminCloseRoom(roomCode: string): boolean {
-    const room = this.rooms.get(roomCode);
-    if (!room) return false;
-
-    // Notify all connected players
-    (room.players || []).forEach((p) => {
-      const client = this.clients.get(p.id);
-      if (client && client.socket.readyState === WebSocket.OPEN) {
-        this.sendMessage(client.socket, {
-          type: 'ERROR',
-          errorCode: 'ROOM_NOT_FOUND',
-          error: 'Cette table a été fermée par le Katika.',
-        });
-      }
-    });
-
-    this.destroyRoom(roomCode, 'adminCloseRoom');
-    return true;
+    return adminCloseRoomImpl(this.getRoomAdminContext(), roomCode);
   }
 
   /**
    * Katika Master Admin: Reset active round
    */
   public static adminResetRound(roomCode: string): boolean {
-    const room = this.rooms.get(roomCode);
-    if (!room) return false;
-    if (room.cash) return false; // une table Cash se ferme (capital rendu), elle ne se relance pas
-
-    this.roomStates.delete(roomCode);
-    room.status = 'LOBBY';
-    room.gameState = null;
-    const maxCapacity = Math.min(4, Math.max(2, room.maxPlayers || 4));
-    (room.players || []).forEach((p, idx) => {
-      p.hand = [];
-      p.tricksWonInRound = 0;
-      p.isReady = true;
-      p.isSpectator = idx >= maxCapacity;
-      p.isEliminated = false;
-      p.isForfeit = false;
-      p.forfeitedForManche = false;
-      p.leftRoom = false;
-      p.score = room.initialCapital;
-      p.capital = room.initialCapital;
-      p.readyForNextPartie = false;
-      if (idx < maxCapacity && p.name.endsWith(' (Obs)')) {
-        p.name = p.name.replace(/\s*\(Obs\)$/, '');
-      }
-    });
-
-    this.broadcastRoomState(roomCode);
-    this.evaluateAutoStart(roomCode);
-    return true;
+    return adminResetRoundImpl(this.getRoomAdminContext(), roomCode);
   }
 
   /**
    * Katika Master Admin: Send admin message to a room or specific player
    */
   public static adminSendMessage(roomCode: string, playerId: string | undefined, message: string, actor: string = 'Katika Master'): boolean {
-    const room = this.rooms.get(roomCode);
-    if (!room) return false;
-
-    if (playerId) {
-      // Send private message to target player
-      const targetPlayer = (room.players || []).find((p) => p.id === playerId);
-      if (!targetPlayer) return false;
-
-      const client = this.clients.get(playerId);
-      if (client && client.socket.readyState === WebSocket.OPEN) {
-        this.sendMessage(client.socket, {
-          type: 'ADMIN_MESSAGE',
-          adminMessage: {
-            senderName: 'Katika',
-            text: message,
-            isPrivate: true,
-          },
-        });
-      }
-    } else {
-      // Broadcast message to all room players
-      (room.players || []).forEach((p) => {
-        const client = this.clients.get(p.id);
-        if (client && client.socket.readyState === WebSocket.OPEN) {
-          this.sendMessage(client.socket, {
-            type: 'ADMIN_MESSAGE',
-            adminMessage: {
-              senderName: 'Katika',
-              text: message,
-              isPrivate: false,
-            },
-          });
-        }
-      });
-    }
-
-    this.addAuditLog({
-      id: `log-${Date.now()}`,
-      timestamp: Date.now(),
-      type: 'KATIKA_ACTION',
-      severity: 'INFO',
-      actor,
-      summary: `Message administratif envoyé sur la table ${roomCode}${playerId ? ` au joueur (${playerId})` : ''} : "${message}"`,
-      details: { roomCode, playerId, message },
-    });
-
-    return true;
+    return adminSendMessageImpl(this.getRoomAdminContext(), roomCode, playerId, message, actor);
   }
 
   // ==========================================
@@ -5404,141 +4950,32 @@ export class RoomManager {
     });
   }
 
-  public static handleHeartbeatPresence(client: ConnectedClient, msg: ClientMessage): void {
-    const now = Date.now();
-    client.lastPing = now;
-
-    // Présence quotidienne (joueurs « app ouverte » dans katika) : ignorée tant que l'identité est provisoire.
-    if (!client.isProvisional) {
-      recordPresenceSeen({
-        playerId: client.playerId,
-        playerName: msg.playerName,
-        isAway: (msg as any).isAway === true,
-        nowMs: now,
-      });
-    }
-
-    // Update room lastSeenAt if in a room
-    if (client.roomCode && this.rooms.has(client.roomCode)) {
-      const room = this.rooms.get(client.roomCode)!;
-      room.lastSeenAt = now;
-      const player = (room.players || []).find((p) => p.id === client.playerId);
-      if (player) {
-        player.lastSeen = now;
-        player.connected = true;
-        if ((msg as any).isAway !== undefined) {
-          player.isAway = (msg as any).isAway;
-        }
-      }
-    }
-
-    // Determine current room summary if active
-    let currentRoomSummary = null;
-    if (client.roomCode && this.rooms.has(client.roomCode)) {
-      const room = this.rooms.get(client.roomCode)!;
-      const humanPlayers = (room.players || []).filter((p) => p.isHuman && !p.isSpectator);
-      const botPlayers = (room.players || []).filter((p) => !p.isHuman);
-      const opponentNames = room.players
-        .filter((p) => p.id !== client.playerId && !p.isSpectator)
-        .map((p) => p.name);
-
-      currentRoomSummary = {
-        maxPlayers: room.maxPlayers,
-        humanPlayersCount: humanPlayers.length,
-        botPlayersCount: botPlayers.length,
-        hasReplaceableBot: botPlayers.length > 0,
-        baseBet: room.baseBet,
-        status: room.status,
-        opponentNames,
-      };
-    }
-
-    // Update user presence
-    const status = msg.statusPresence || (client.roomCode ? (this.rooms.get(client.roomCode)?.status === 'PLAYING' ? 'IN_GAME' : 'IN_LOBBY') : 'ONLINE_IDLE');
-    const presence: UserPresence = {
-      userId: client.playerId,
-      displayName: msg.playerName || 'Joueur',
-      avatarId: msg.avatarSeed || 'default',
-      status,
-      currentRoomCode: client.roomCode,
-      currentRoomSummary,
-      lastSeenAt: now,
+  private static getPresenceAndTablesContext(): PresenceAndTablesContext {
+    return {
+      rooms: this.rooms,
+      clients: this.clients,
+      userPresences: this.userPresences,
+      presenceSettingsCache: this.presenceSettingsCache,
+      openTableRefs: this.openTableRefs,
+      cashViewAccessCache: this.cashViewAccessCache,
+      getEngineConfig: () => this.engineConfig,
+      getPresenceSettingsRuntime: () => this.presenceSettingsRuntime,
+      getCashRuntime: () => this.getCashRuntime(),
+      sendMessage: (socket, message) => this.sendMessage(socket, message),
+      isVerifiedGooglePlayer: (client) => this.isVerifiedGooglePlayer(client),
+      getActivePlayerSanction: (playerId) => this.getActivePlayerSanction(playerId),
+      getConfirmedFriendIds: (uid) => this.getConfirmedFriendIds(uid),
+      getBlockedIds: (uid) => this.getBlockedIds(uid),
+      loadPresenceSettings: (uid) => this.loadPresenceSettings(uid),
     };
-    this.userPresences.set(client.playerId, presence);
-    if (this.isVerifiedGooglePlayer(client)) {
-      void this.loadPresenceSettings(client.playerId);
-    }
-
-    this.sendMessage(client.socket, {
-      type: 'PONG',
-      timestamp: now,
-    });
   }
 
-  public static async handleGetFriendsPresence(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const friendUserIds = msg.friendUserIds || [];
-    const now = Date.now();
-    const presences: UserPresence[] = [];
+  public static handleHeartbeatPresence(client: ConnectedClient, msg: ClientMessage): void {
+    handleHeartbeatPresenceImpl(this.getPresenceAndTablesContext(), client, msg);
+  }
 
-    if (!client.playerId || friendUserIds.length === 0) {
-      this.sendMessage(client.socket, {
-        type: 'FRIENDS_PRESENCE_UPDATE',
-        presences: [],
-        timestamp: now,
-      });
-      return;
-    }
-
-    const confirmedFriendIds = await this.getConfirmedFriendIds(client.playerId);
-
-    for (const friendId of friendUserIds) {
-      if (!friendId) continue;
-      // Filtrer silencieusement les UIDs qui ne sont pas de vrais amis confirmés
-      if (!confirmedFriendIds.has(friendId)) continue;
-
-      let presence = this.userPresences.get(friendId);
-      const friendClient = this.clients.get(friendId);
-      const isSocketOpen = friendClient && friendClient.socket.readyState === WebSocket.OPEN;
-
-      if (presence && (now - presence.lastSeenAt < Number(this.engineConfig.friendPresenceFreshSeconds ?? 25) * 1000 || isSocketOpen)) {
-        if (presence.currentRoomCode && this.rooms.has(presence.currentRoomCode)) {
-          const room = this.rooms.get(presence.currentRoomCode)!;
-          const humanPlayers = (room.players || []).filter((p) => p.isHuman && !p.isSpectator);
-          const botPlayers = (room.players || []).filter((p) => !p.isHuman);
-          const opponentNames = room.players
-            .filter((p) => p.id !== friendId && !p.isSpectator)
-            .map((p) => p.name);
-          presence = {
-            ...presence,
-            status: room.status === 'PLAYING' ? 'IN_GAME' : 'IN_LOBBY',
-            currentRoomSummary: {
-              maxPlayers: room.maxPlayers,
-              humanPlayersCount: humanPlayers.length,
-              botPlayersCount: botPlayers.length,
-              hasReplaceableBot: botPlayers.length > 0,
-              baseBet: room.baseBet,
-              status: room.status,
-              opponentNames,
-            },
-          };
-        }
-        presences.push(presence);
-      } else {
-        presences.push({
-          userId: friendId,
-          displayName: 'Ami',
-          avatarId: 'default',
-          status: 'OFFLINE',
-          lastSeenAt: presence ? presence.lastSeenAt : 0,
-        });
-      }
-    }
-
-    this.sendMessage(client.socket, {
-      type: 'FRIENDS_PRESENCE_UPDATE',
-      presences,
-      timestamp: now,
-    });
+  public static handleGetFriendsPresence(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleGetFriendsPresenceImpl(this.getPresenceAndTablesContext(), client, msg);
   }
 
   /**
@@ -5605,33 +5042,7 @@ export class RoomManager {
 
   /** Liste des joueurs Google en ligne et visibles. Répond depuis la mémoire du serveur : aucune lecture Firestore. */
   public static handleGetOnlinePlayers(client: ConnectedClient): void {
-    if (!this.isVerifiedGooglePlayer(client)) {
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'AUTH_REQUIRED',
-        error: 'Connecte-toi avec Google pour voir les joueurs en ligne.',
-      });
-      return;
-    }
-    const now = Date.now();
-    const onlinePlayers = buildOnlinePlayers({
-      presences: this.userPresences.values(),
-      nowMs: now,
-      freshMs: Number(this.engineConfig.friendPresenceFreshSeconds ?? 25) * 1000,
-      selfId: client.playerId,
-      settingsOf: (id) => this.presenceSettingsCache.get(id),
-      isSocketOpen: (id) => {
-        const other = this.clients.get(id);
-        return !!other && other.socket.readyState === WebSocket.OPEN;
-      },
-      roomStatusOf: (code) => {
-        const room = this.rooms.get(code);
-        if (!room) return undefined;
-        return room.status === 'PLAYING' ? 'PLAYING' : room.status === 'LOBBY' ? 'LOBBY' : 'OTHER';
-      },
-      limit: Number(this.engineConfig.onlinePlayersListMax ?? 50),
-    });
-    this.sendMessage(client.socket, { type: 'ONLINE_PLAYERS_UPDATE', onlinePlayers, timestamp: now });
+    handleGetOnlinePlayersImpl(this.getPresenceAndTablesContext(), client);
   }
 
   // ── Tables ouvertes ───────────────────────────────────────────────────────────────────────────────────────────
@@ -5655,162 +5066,27 @@ export class RoomManager {
     }
   }
 
-  private static toOpenTableView(room: MultiplayerRoom): OpenTableRoomView {
-    const hostPlayer = (room.players || []).find((p) => p.id === (room.originalHostId || room.hostId));
-    return {
-      id: room.id,
-      cash: Boolean(room.cash),
-      cashClosed: room.cash?.closed,
-      cashOpenSeats: room.cash ? Object.values(room.cash.seats || {}).filter((seat) => seat.open).length : undefined,
-      cashRakePercent: room.cash?.rakePercent,
-      isPublic: room.isPublic !== false,
-      status: room.status,
-      maxPlayers: room.maxPlayers,
-      baseBet: room.baseBet,
-      hostName: room.hostName,
-      hostAvatarSeed: hostPlayer?.avatarSeed,
-      players: (room.players || []).map((p) => {
-        const other = this.clients.get(p.id);
-        return {
-          id: p.id,
-          name: p.name,
-          isHuman: Boolean(p.isHuman),
-          isSpectator: Boolean(p.isSpectator),
-          connected: Boolean(p.connected && other && other.socket.readyState === WebSocket.OPEN),
-        };
-      }),
-    };
-  }
-
-  /** Tables gratuites ouvertes pour ce joueur. Les blocages sont relus (en mémoire tampon) pour les seuls joueurs des tables retenues. */
-  private static async computeFreeOpenTables(uid: string, limit: number): Promise<FreeOpenTable[]> {
-    const views = [...this.rooms.values()].filter((r) => r && r.id && r.players && r.players.length > 0).map((r) => this.toOpenTableView(r));
-    const friendIds = await this.getConfirmedFriendIds(uid);
-    const firstPass = buildFreeOpenTables({ rooms: views, selfId: uid, friendIds, isHidden: () => false, isBlockedWith: () => false, limit: limit * 3 });
-
-    const seatedIds = new Set<string>();
-    firstPass.forEach((t) => {
-      const room = this.rooms.get(t.roomId);
-      (room?.players || []).forEach((p) => {
-        if (p.isHuman && !p.isSpectator && p.id !== uid) seatedIds.add(p.id);
-      });
-    });
-    const mine = await this.getBlockedIds(uid);
-    const theirs = new Map<string, Set<string>>();
-    const hidden = new Set<string>();
-    await Promise.all(
-      [...seatedIds].map(async (id) => {
-        theirs.set(id, await this.getBlockedIds(id));
-        if (friendIds.has(id)) {
-          const settings = await this.loadPresenceSettings(id);
-          if (settings?.hidden) hidden.add(id);
-        }
-      })
-    );
-    return buildFreeOpenTables({
-      rooms: views,
-      selfId: uid,
-      friendIds,
-      isHidden: (id) => hidden.has(id),
-      isBlockedWith: (id) => mine.has(id) || Boolean(theirs.get(id)?.has(uid)),
-      limit,
-    });
-  }
-
   /** Le joueur peut-il voir les niveaux Kora Cash ? Mêmes conditions d'accès que l'entrée, sans le consentement (la page Cash le demande). */
-  private static async mayViewCashLevels(uid: string): Promise<boolean> {
-    const now = Date.now();
-    const cacheMs = Number(this.engineConfig.openTablesAccessCacheSeconds ?? 60) * 1000;
-    const cached = this.cashViewAccessCache.get(uid);
-    if (cached && now - cached.fetchedAt < cacheMs) return cached.allowed;
-    let allowed = false;
-    try {
-      const runtime = this.getCashRuntime();
-      const { open } = await runtime.getAccess();
-      if (open && !this.engineConfig.isMaintenanceMode) {
-        const sanction = this.getActivePlayerSanction(uid);
-        const banned = Boolean(sanction && (sanction.status === 'BANNED' || sanction.sanctionType === 'TEMP_BAN' || sanction.sanctionType === 'PERM_BAN'));
-        allowed = !banned && (await runtime.checkEntry(uid)) === null;
-      }
-    } catch (err) {
-      console.error('[KoraCash] Droit de voir les niveaux impossible à lire:', err instanceof Error ? err.message : String(err));
-    }
-    this.cashViewAccessCache.set(uid, { allowed, fetchedAt: now });
-    return allowed;
+  private static mayViewCashLevels(uid: string): Promise<boolean> {
+    return mayViewCashLevelsImpl(this.getPresenceAndTablesContext(), uid);
   }
 
   /** Liste des tables ouvertes : gratuites (salons publics et tables d'amis) ou niveaux Kora Cash. Une seule des deux par demande. */
-  public static async handleGetOpenTables(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    if (!this.isVerifiedGooglePlayer(client)) {
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'AUTH_REQUIRED', error: 'Connecte-toi avec Google pour voir les tables ouvertes.' });
-      return;
-    }
-    const uid = client.playerId;
-    const now = Date.now();
-
-    if (msg.openTablesMode === 'CASH') {
-      const levels = (await this.mayViewCashLevels(uid))
-        ? buildCashOpenLevels([...this.rooms.values()].filter((r) => r && r.cash).map((r) => this.toOpenTableView(r)))
-        : [];
-      this.sendMessage(client.socket, { type: 'OPEN_TABLES_UPDATE', openTables: { mode: 'CASH', levels }, timestamp: now });
-      return;
-    }
-
-    const lifetimeMs = Number(this.engineConfig.openTableRefLifetimeSeconds ?? 120) * 1000;
-    for (const [ref, entry] of this.openTableRefs) {
-      if (entry.expiresAt <= now) this.openTableRefs.delete(ref);
-    }
-    const found = await this.computeFreeOpenTables(uid, Number(this.engineConfig.openTablesListMax ?? 30));
-    const tables = found.map(({ roomId, ...entry }) => {
-      if (entry.kind === 'PUBLIC') return entry;
-      const ref = randomBytes(9).toString('hex');
-      this.openTableRefs.set(ref, { uid, roomId, expiresAt: now + lifetimeMs });
-      return { ...entry, id: ref };
-    });
-    this.sendMessage(client.socket, { type: 'OPEN_TABLES_UPDATE', openTables: { mode: 'FREE', tables }, timestamp: now });
+  public static handleGetOpenTables(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleGetOpenTablesImpl(this.getPresenceAndTablesContext(), client, msg);
   }
 
   /** Clic sur une table d'ami : le code n'est donné qu'après revérification (ami toujours assis, place libre, aucun blocage). */
-  public static async handleResolveOpenTable(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    const refuse = () =>
-      this.sendMessage(client.socket, { type: 'ERROR', errorCode: 'ROOM_NOT_FOUND', error: 'Cette table n\'est plus disponible. Actualise la liste.' });
-    if (!this.isVerifiedGooglePlayer(client)) return refuse();
-    const entry = typeof msg.tableRef === 'string' ? this.openTableRefs.get(msg.tableRef) : undefined;
-    if (!entry || entry.uid !== client.playerId || entry.expiresAt <= Date.now()) return refuse();
-    const stillOpen = (await this.computeFreeOpenTables(client.playerId, Number(this.engineConfig.openTablesListMax ?? 30) * 2)).some((t) => t.roomId === entry.roomId);
-    if (!stillOpen) return refuse();
-    this.sendMessage(client.socket, { type: 'OPEN_TABLE_TARGET', matchedRoomCode: entry.roomId, timestamp: Date.now() });
+  public static handleResolveOpenTable(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleResolveOpenTableImpl(this.getPresenceAndTablesContext(), client, msg);
   }
 
-  public static async handleGetPresenceSettings(client: ConnectedClient): Promise<void> {
-    if (!this.isVerifiedGooglePlayer(client)) return;
-    const settings = (await this.loadPresenceSettings(client.playerId)) ?? { ...DEFAULT_PRESENCE_SETTINGS };
-    this.sendMessage(client.socket, { type: 'PRESENCE_SETTINGS', presenceSettings: settings, timestamp: Date.now() });
+  public static handleGetPresenceSettings(client: ConnectedClient): Promise<void> {
+    return handleGetPresenceSettingsImpl(this.getPresenceAndTablesContext(), client);
   }
 
-  public static async handleSetPresenceSettings(client: ConnectedClient, msg: ClientMessage): Promise<void> {
-    if (!this.isVerifiedGooglePlayer(client)) return;
-    const current = (await this.loadPresenceSettings(client.playerId)) ?? { ...DEFAULT_PRESENCE_SETTINGS };
-    const patch = msg.presenceSettings || {};
-    const next: PresenceSettings = {
-      hidden: typeof patch.hidden === 'boolean' ? patch.hidden : current.hidden,
-      friendsOnlyInvites: typeof patch.friendsOnlyInvites === 'boolean' ? patch.friendsOnlyInvites : current.friendsOnlyInvites,
-      searchAlerts: typeof patch.searchAlerts === 'boolean' ? patch.searchAlerts : current.searchAlerts,
-    };
-    try {
-      await this.presenceSettingsRuntime.save(client.playerId, next);
-    } catch (err) {
-      console.error('[RoomManager] Enregistrement des réglages de visibilité impossible:', err instanceof Error ? err.message : String(err));
-      this.sendMessage(client.socket, {
-        type: 'ERROR',
-        errorCode: 'GENERIC',
-        error: 'Ton réglage n\'a pas pu être enregistré. Réessaie.',
-      });
-      this.sendMessage(client.socket, { type: 'PRESENCE_SETTINGS', presenceSettings: current, timestamp: Date.now() });
-      return;
-    }
-    this.presenceSettingsCache.set(client.playerId, next);
-    this.sendMessage(client.socket, { type: 'PRESENCE_SETTINGS', presenceSettings: next, timestamp: Date.now() });
+  public static handleSetPresenceSettings(client: ConnectedClient, msg: ClientMessage): Promise<void> {
+    return handleSetPresenceSettingsImpl(this.getPresenceAndTablesContext(), client, msg);
   }
 
   private static getSocialContext(): SocialContext {
