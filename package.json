@@ -1,7 +1,7 @@
 {
   "name": "njambo-kora",
   "private": true,
-  "version": "2.5.417",
+  "version": "2.5.418",
   "type": "module",
   "scripts": {
     "version:sync": "node scripts/sync-version.js",

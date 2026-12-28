@@ -175,6 +175,14 @@ export function getTodaySnapshot(): MetricsSnapshot {
   };
 }
 
+/** Version publique du relevé du jour (/api/health) : aucun identifiant de joueur, seulement des nombres. */
+export type PublicMetricsSnapshot = Omit<MetricsSnapshot, 'disconnectionsByPlayer'>;
+
+export function getPublicSnapshot(): PublicMetricsSnapshot {
+  const { disconnectionsByPlayer: _identifiants, ...publicMetrics } = getTodaySnapshot();
+  return publicMetrics;
+}
+
 /** Écrit le compteur du jour dans Firestore. N'écrase jamais un jour différent de celui en mémoire. */
 export async function flushMetricsToStore(): Promise<boolean> {
   rollIfNewDay();
