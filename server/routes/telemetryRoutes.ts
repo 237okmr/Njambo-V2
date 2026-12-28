@@ -15,7 +15,7 @@ import { getEngineConfig, getEngineConfigVersion } from '../engine/engineConfig'
 import { verifyFirebaseIdToken } from '../firebaseAdmin';
 import { recordClientReads } from '../katika/clientReads';
 import { buildFreeTablePreview } from '../linkPreview/tablePreview';
-import { getTodaySnapshot } from '../rooms/connectionMetrics';
+import { getPublicSnapshot } from '../rooms/connectionMetrics';
 import { saveSoloPartieBatch } from '../rooms/gameRecordStore';
 import { RoomManager } from '../rooms/roomManager';
 
@@ -208,7 +208,7 @@ export function registerTelemetryRoutes(app: Express, ctx: { instanceId: string;
       activeRooms: RoomManager.getActiveRoomsCount(),
       configVersion: getEngineConfigVersion(),
       configStore: getConfigStoreStatus(),
-      connectionMetrics: getTodaySnapshot(),
+      connectionMetrics: getPublicSnapshot(),
       timestamp: Date.now(),
     });
   });

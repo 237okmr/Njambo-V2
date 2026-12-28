@@ -1,3 +1,3 @@
 // App version build metadata - synchronized automatically
-export const APP_VERSION = "2.5.417";
-export const APP_BUILD_ID = "2026.11.19-v25417";
+export const APP_VERSION = "2.5.418";
+export const APP_BUILD_ID = "2026.12.28-v25418";

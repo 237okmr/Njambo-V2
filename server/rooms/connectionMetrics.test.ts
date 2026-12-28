@@ -14,6 +14,7 @@ import {
   recordRejectedInvalidIdentifier,
   recordPushOutcome,
   getTodaySnapshot,
+  getPublicSnapshot,
 } from './connectionMetrics';
 
 describe('mesures de santé des connexions', () => {
@@ -90,5 +91,13 @@ describe('mesures de santé des connexions', () => {
     assert.equal((after.SYSTEM_other || 0) - (before.SYSTEM_other || 0), 1);
     assert.equal((after.SYSTEM_ok || 0) - (before.SYSTEM_ok || 0), 1);
     assert.equal(Object.keys(after).some((k) => k.includes('Xvhce')), false);
+  });
+
+  it("le relevé public (/api/health) ne contient aucun identifiant de joueur", () => {
+    recordDisconnection('joueur_a_ne_pas_exposer', 1006);
+    const publicSnapshot = getPublicSnapshot();
+    assert.equal('disconnectionsByPlayer' in publicSnapshot, false);
+    assert.equal(JSON.stringify(publicSnapshot).includes('joueur_a_ne_pas_exposer'), false);
+    assert.equal(publicSnapshot.playersWithMultipleDisconnects, getTodaySnapshot().playersWithMultipleDisconnects);
   });
 });
